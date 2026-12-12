@@ -1,10 +1,29 @@
 {
-  "name": "@local/dsh-task-board",
-  "version": "4.3.0",
-  "private": true,
+  "name": "dsh-task-board",
+  "version": "4.8.0",
   "type": "module",
-  "description": "Task board you manage by hand: create, assign to Sessions, track status, priority, due date, notes and multi-level subtasks; create a Session from a chosen Workspace with an initial requirement; the agent may read the board and open a new-task card that only the user confirms",
+  "description": "Task board you manage by hand: create, assign to Sessions, track status, priority, due date, notes and multi-level subtasks; the conversation header shows which tasks hold the open conversation; right-click a selected passage in a conversation to nest it as a subtask of a task that conversation holds; create a Session from a chosen Workspace with an initial requirement; the agent may read the board and open a new-task card that only the user confirms",
   "license": "MIT",
+  "author": "yubuhui",
+  "homepage": "https://github.com/yubuhui/dsh-task-board#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/yubuhui/dsh-task-board.git"
+  },
+  "bugs": {
+    "url": "https://github.com/yubuhui/dsh-task-board/issues"
+  },
+  "keywords": [
+    "dsh",
+    "deepseek-harness",
+    "dsh-plugin",
+    "plugin",
+    "task-board",
+    "todo"
+  ],
+  "engines": {
+    "dsh": ">=0.1.7-rc.2 <0.4.0-0"
+  },
   "exports": {
     ".": "./index.js",
     "./client": "./client.js",
@@ -20,7 +39,9 @@
     "icon.svg"
   ],
   "dsh": {
-    "bundle": { "patch": "./cordis.patch.yml" },
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
     "client": {
       "platform": "web",
       "immediately": true

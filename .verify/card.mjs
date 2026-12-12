@@ -8,119 +8,7 @@
  * right-sidebar pane uses, so this test also asserts the exact POST it sends.
  */
 import assert from 'node:assert/strict'
-
-/* ── a tiny React stand-in ─────────────────────────────────────────────── */
-
-/** Hooks read and write through the component instance being rendered. */
-let activeInstance = null
-
-const React = {
-  createElement(type, props, ...children) {
-    return {
-      type,
-      props: props || {},
-      children: children.flat(Infinity).filter(child => child !== null && child !== undefined && child !== false && child !== true),
-    }
-  },
-  useState(initial) {
-    const instance = activeInstance
-    const index = instance.index++
-    if (!(index in instance.hooks.states)) {
-      instance.hooks.states[index] = typeof initial === 'function' ? initial() : initial
-    }
-    const set = next => {
-      const value = typeof next === 'function' ? next(instance.hooks.states[index]) : next
-      if (Object.is(value, instance.hooks.states[index])) return
-      instance.hooks.states[index] = value
-      instance.root.rerender()
-    }
-    return [instance.hooks.states[index], set]
-  },
-  useEffect(effect, deps) {
-    const instance = activeInstance
-    const index = instance.index++
-    const stored = instance.hooks.effects[index]
-    const changed = stored === undefined || deps === undefined || stored.deps === null
-      || deps.some((dep, position) => !Object.is(dep, stored.deps[position]))
-    if (!changed) return
-    instance.hooks.effects[index] = { deps: deps === undefined ? null : deps.slice(), cleanup: stored === undefined ? null : stored.cleanup }
-    instance.pendingEffects.push(() => {
-      if (stored !== undefined && typeof stored.cleanup === 'function') stored.cleanup()
-      const cleanup = effect()
-      const slot = instance.hooks.effects[index]
-      if (slot !== undefined) slot.cleanup = typeof cleanup === 'function' ? cleanup : null
-    })
-  },
-  useSyncExternalStore(_subscribe, getSnapshot) {
-    return getSnapshot()
-  },
-}
-
-/** Create one component instance with its own hook storage. */
-function makeInstance(component, props, parent) {
-  return {
-    component,
-    props,
-    parent,
-    root: null,
-    hooks: { states: [], effects: [] },
-    children: new Map(),
-    index: 0,
-    pendingEffects: [],
-    tree: null,
-  }
-}
-
-/** Turn a vnode tree into plain nodes, reusing child instances across renders. */
-function toTree(vnode, parent, position) {
-  if (vnode === null || vnode === undefined || vnode === false || vnode === true) return null
-  if (Array.isArray(vnode)) {
-    return vnode.map((child, index) => toTree(child, parent, index)).flat(Infinity).filter(node => node !== null)
-  }
-  if (typeof vnode === 'string' || typeof vnode === 'number') return { text: String(vnode) }
-  if (typeof vnode.type === 'function') {
-    const key = vnode.props !== undefined && vnode.props.key !== undefined ? String(vnode.props.key) : 'at:' + position
-    let child = parent.children.get(key)
-    if (child === undefined) {
-      child = makeInstance(vnode.type, vnode.props, parent)
-      child.root = parent.root === null ? parent : parent.root
-      parent.children.set(key, child)
-    } else {
-      child.props = vnode.props
-    }
-    return renderInstance(child)
-  }
-  const children = (vnode.children || []).map((child, index) => toTree(child, parent, index)).flat(Infinity).filter(node => node !== null)
-  return { tag: vnode.type, props: vnode.props, children }
-}
-
-/** Render one instance, running its pending effects. */
-function renderInstance(instance) {
-  instance.index = 0
-  instance.pendingEffects = []
-  const previous = activeInstance
-  activeInstance = instance
-  let output
-  try {
-    output = instance.component(instance.props)
-  } finally {
-    activeInstance = previous
-  }
-  for (const run of instance.pendingEffects) run()
-  return toTree(output, instance, 0)
-}
-
-/** Mount one component as a fresh root. */
-function mount(component, props) {
-  const root = makeInstance(component, props, null)
-  root.root = root
-  root.rerender = () => {
-    root.tree = renderInstance(root)
-    return root.tree
-  }
-  root.rerender()
-  return root
-}
+import { React, byClass, mount, textOf, walk } from './react-shim.mjs'
 
 /* ── a fake page ───────────────────────────────────────────────────────── */
 
@@ -151,7 +39,7 @@ globalThis.window = {
 
 await import('../client.js')
 assert.notEqual(loaded, null, 'the Client bundle must register itself')
-assert.equal(loaded.id, '@local/dsh-task-board')
+assert.equal(loaded.id, 'dsh-task-board')
 
 const module = loaded.factory(name => {
   if (name === 'react') return React
@@ -204,7 +92,7 @@ module.apply(ctx)
 
 const tail = registrations.find(entry => entry.config.name === 'conversation.chat.turnTail')
 assert.ok(tail, 'the Client must register the end-of-turn card')
-assert.equal(tail.config.id, '@local/dsh-task-board')
+assert.equal(tail.config.id, 'dsh-task-board')
 assert.equal(tail.config.locale, 'task-board')
 assert.equal(registrations.filter(entry => entry.config.name === 'tool.call.toolview').length, 0,
   'the card must not also render at the tool call')
@@ -280,36 +168,6 @@ globalThis.fetch = async (path, init) => {
       }
     },
   }
-}
-
-/** Walk a rendered tree. */
-function walk(node, visit) {
-  if (node === null || node === undefined) return
-  if (Array.isArray(node)) {
-    for (const child of node) walk(child, visit)
-    return
-  }
-  visit(node)
-  if (Array.isArray(node.children)) for (const child of node.children) walk(child, visit)
-}
-
-/** Collect every element carrying one class. */
-function byClass(tree, className) {
-  const found = []
-  walk(tree, node => {
-    if (node.tag === undefined || node.props === undefined) return
-    const classes = typeof node.props.className === 'string' ? node.props.className.split(/\s+/) : []
-    if (classes.includes(className)) found.push(node)
-  })
-  return found
-}
-
-/** Flatten the text of a node. */
-function textOf(node) {
-  if (node === null || node === undefined) return ''
-  if (Array.isArray(node)) return node.map(textOf).join('')
-  if (node.text !== undefined) return node.text
-  return (node.children || []).map(textOf).join('')
 }
 
 /** A board store the card can subscribe to, without touching the real one. */
