@@ -72,7 +72,7 @@ window.__ModuleLoader__.load({
      * loaded, so after an update the footer is how either side can tell whether
      * the page is running the new half or a stale one.
      */
-    const VERSION = '4.8.0'
+    const VERSION = '4.9.0'
 
     const DICT = {
       zh: {
@@ -703,24 +703,29 @@ window.__ModuleLoader__.load({
 
     /** Theme-token styles; every color comes from the host palette. */
     const CSS = [
-      // The pane body this mounts into is a scroll container of its own, so the
-      // pane has to be exactly its box: `height:100%` plus padding under the
-      // default content-box sizing is 32px taller than the slot, and that
-      // overflow shows up as a second scrollbar beside ours.
-      // The pane scrolls one way only: sideways there is nothing to reach, so a
+      // The pane is three regions stacked in one full-height column: a fixed
+      // top (title, quick add, filters), the task list as the only scroll area,
+      // and a fixed footer. The pane itself never scrolls, so the header and
+      // footer stay put while the rows move under them.
+      // The right sidebar mounts this into a scroll container of its own and
+      // gives the tab body exactly that height, so the pane has to be exactly
+      // its box: `height:100%` plus padding under the default content-box
+      // sizing would be 32px taller than the slot and show up as a second
+      // scrollbar in the host's tab body.
+      // The list scrolls one way only: sideways there is nothing to reach, so a
       // row that cannot fit is clipped by its own rules below instead of
-      // turning the whole board into a second (horizontal) scrollbar.
+      // turning the board into a horizontal scrollbar.
       // `position: relative` makes the pane the containing block of every
       // absolutely positioned descendant it draws (the screen-reader-only
       // `.tsk-sr` markers are 1px boxes). Unpositioned, their containing block
-      // was the host's tab body, outside this scroll container: they escaped its
-      // clipping and pushed that outer body into a scrollbar of its own, right
-      // beside ours — the second bar.
-      '.tsk-pane{position:relative;box-sizing:border-box;height:100%;max-height:100%;min-height:0;overflow-y:auto;overflow-x:hidden;display:flex;flex-direction:column;gap:6px;padding:10px 10px 22px;color:var(--dsw-alias-label-primary);background:var(--dsw-alias-bg-base);font-size:13px;}',
+      // was the host's tab body, outside the pane: they escaped its clipping
+      // and pushed that outer body into a scrollbar of its own, right beside
+      // ours — the second bar.
+      '.tsk-pane{position:relative;box-sizing:border-box;height:100%;max-height:100%;min-height:0;overflow:hidden;display:flex;flex-direction:column;gap:6px;padding:10px;color:var(--dsw-alias-label-primary);background:var(--dsw-alias-bg-base);font-size:13px;}',
       // Every element this plugin draws sizes itself border-box, so a `width:100%`
       // field with padding can never overhang its row either.
       '.tsk-pane *,.tsk-sel *,.tsk-dialog *{box-sizing:border-box;}',
-      '.tsk-head{display:flex;align-items:center;gap:6px;}',
+      '.tsk-head{flex:none;display:flex;align-items:center;gap:6px;}',
       '.tsk-head-main{display:flex;flex-direction:column;gap:1px;flex:1;min-width:0;}',
       '.tsk-title{font-size:14px;line-height:20px;font-weight:600;margin:0;}',
       '.tsk-sub{font-size:11px;line-height:15px;color:var(--dsw-alias-label-secondary);}',
@@ -728,7 +733,7 @@ window.__ModuleLoader__.load({
       '.tsk-icon-btn:hover{background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-primary);}',
       '.tsk-icon-btn[aria-pressed="true"]{background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-brand-primary);}',
       '.tsk-icon-btn:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:1px;}',
-      '.tsk-quick{display:flex;align-items:center;gap:6px;}',
+      '.tsk-quick{flex:none;display:flex;align-items:center;gap:6px;}',
       '.tsk-quick .tsk-input{flex:1 1 auto;min-width:0;}',
       '.tsk-quick[data-tsk-draft]{margin:1px 0 3px;}',
       '.tsk-input{width:100%;height:26px;padding:0 7px;border:1px solid var(--dsw-alias-border-l1);border-radius:6px;background:transparent;color:var(--dsw-alias-label-primary);font:inherit;font-size:12px;}',
@@ -739,14 +744,20 @@ window.__ModuleLoader__.load({
       '.tsk-btn.is-danger{color:var(--dsw-alias-state-error-primary);border-color:var(--dsw-alias-state-error-primary);}',
       '.tsk-btn:disabled{opacity:.55;cursor:default;}',
       '.tsk-btn:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:1px;}',
-      '.tsk-toolbar{display:flex;align-items:center;gap:6px;flex-wrap:wrap;}',
+      '.tsk-toolbar{flex:none;display:flex;align-items:center;gap:6px;flex-wrap:wrap;}',
       '.tsk-seg{display:inline-flex;padding:2px;border-radius:7px;background:var(--dsw-alias-bg-layer-2);}',
       '.tsk-seg button{padding:2px 8px;border:0;border-radius:5px;background:transparent;color:var(--dsw-alias-label-secondary);font:inherit;font-size:11.5px;cursor:pointer;}',
       '.tsk-seg button[aria-pressed="true"]{background:var(--dsw-alias-bg-overlay);color:var(--dsw-alias-label-primary);font-weight:600;}',
       '.tsk-search{flex:1;min-width:70px;height:24px;padding:0 7px;border:1px solid var(--dsw-alias-border-l1);border-radius:6px;background:transparent;color:var(--dsw-alias-label-primary);font:inherit;font-size:11.5px;}',
       '.tsk-search:focus{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:-1px;}',
-      '.tsk-body{display:flex;flex-direction:column;gap:1px;min-width:0;}',
-      '.tsk-node{display:block;min-width:0;}',
+      // The middle region takes whatever height is left after the fixed header
+      // and footer, and is the pane's only vertical scroll container. `min-height:0`
+      // is what lets a flex child shrink below its content and scroll instead of
+      // pushing the footer out of the pane.
+      '.tsk-body{flex:1 1 auto;min-height:0;overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain;display:flex;flex-direction:column;gap:1px;min-width:0;}',
+      // Rows keep their natural height in the scrolling column, so a long list
+      // overflows into the list's scrollbar instead of squeezing the rows.
+      '.tsk-node{flex:none;display:block;min-width:0;}',
       '.tsk-row{position:relative;display:flex;align-items:center;gap:5px;min-height:28px;padding:2px 4px;border-radius:6px;min-width:0;}',
       '.tsk-row:hover{background:var(--dsw-alias-bg-layer-2);}',
       // The row's controls appear on hover, so the row takes the same background
@@ -838,7 +849,8 @@ window.__ModuleLoader__.load({
       '.tsk-state-title{font-size:12.5px;color:var(--dsw-alias-label-primary);margin-bottom:3px;}',
       '.tsk-state.is-error .tsk-state-title{color:var(--dsw-alias-state-error-primary);}',
       '.tsk-error{margin:0 0 4px;padding:5px 7px;border-radius:6px;font-size:11px;color:var(--dsw-alias-state-error-primary);background:color-mix(in srgb, var(--dsw-alias-state-error-primary) 10%, transparent);}',
-      '.tsk-foot{display:flex;align-items:center;justify-content:space-between;gap:6px;padding-top:2px;font-size:10.5px;color:var(--dsw-alias-label-secondary);}',
+      '.tsk-pane>.tsk-error{flex:none;}',
+      '.tsk-foot{flex:none;display:flex;align-items:center;justify-content:space-between;gap:6px;padding-top:2px;font-size:10.5px;color:var(--dsw-alias-label-secondary);}',
       '.tsk-link{padding:1px 3px;border:0;border-radius:4px;background:transparent;color:var(--dsw-alias-brand-primary);font:inherit;font-size:11px;cursor:pointer;}',
       '.tsk-link:hover{background:var(--dsw-alias-bg-layer-2);}',
       '.tsk-link:disabled{opacity:.55;cursor:default;}',
@@ -974,22 +986,22 @@ window.__ModuleLoader__.load({
         let loadInFlight = null
 
         /**
-         * Where the board pane is scrolled to. The right column mounts its tab
-         * body per Session, so switching conversations replaces the DOM and its
-         * scroll offset with it; the offset therefore lives outside the
-         * component and a freshly mounted pane returns to it.
+         * Where the board's task list is scrolled to. The right column mounts
+         * its tab body per Session, so switching conversations replaces the DOM
+         * and its scroll offset with it; the offset therefore lives outside the
+         * component and a freshly mounted list returns to it.
          */
-        let paneScrollTop = 0
+        let listScrollTop = 0
 
         /**
          * Take over one scroll container: put it back where the last one stood,
          * then keep the offset current so the next mount can do the same.
-         * @param node - the pane's scroll container, or null when there is none.
+         * @param node - the task list's scroll container, or null when there is none.
          * @returns cleanup that stops listening.
          */
         function bindPaneScroll(node) {
           if (node === null || node === undefined) return () => {}
-          if (paneScrollTop > 0 && typeof node.scrollTop === 'number') node.scrollTop = paneScrollTop
+          if (listScrollTop > 0 && typeof node.scrollTop === 'number') node.scrollTop = listScrollTop
           const remember = () => {
             if (typeof node.scrollTop !== 'number') return
             // Short content clamps the offset to zero on its own; that is not
@@ -997,7 +1009,7 @@ window.__ModuleLoader__.load({
             if (typeof node.scrollHeight === 'number'
               && typeof node.clientHeight === 'number'
               && node.scrollHeight <= node.clientHeight) return
-            paneScrollTop = node.scrollTop
+            listScrollTop = node.scrollTop
           }
           if (typeof node.addEventListener !== 'function') return remember
           node.addEventListener('scroll', remember, { passive: true })
@@ -1031,7 +1043,11 @@ window.__ModuleLoader__.load({
         }
 
         /**
-         * Read the Sessions a task may be assigned to.
+         * Read every Session a task may hold: listed, not a subagent of another
+         * conversation, and no longer a blank draft. The full list matters even
+         * when it is long — an assignee is stored by id, and looking it up in a
+         * "recent 80" slice would make older linked Sessions read as missing,
+         * leaving their rows disabled and their titles replaced by raw ids.
          * @returns newest first, without subagent or blank rows.
          */
         function readSessions() {
@@ -1050,7 +1066,7 @@ window.__ModuleLoader__.load({
               })
             }
             rows.sort((left, right) => right.updatedAt - left.updatedAt)
-            return rows.slice(0, 80)
+            return rows
           } catch {
             return []
           }
@@ -3242,21 +3258,21 @@ window.__ModuleLoader__.load({
           const state = useSyncExternalStore(props.store.subscribe, props.store.getSnapshot)
           const { rows: sessions, current } = useSessionMirror(props)
           const statuses = useSessionStatuses(props)
-          const paneRef = useRef(null)
+          const scrollRef = useRef(null)
           // The right column owns one tab body per Session, so this component is
-          // replaced whenever the conversation changes. The scroll offset is
-          // therefore kept outside it and handed back to the new DOM node.
-          useEffect(() => props.bindPaneScroll(paneRef.current), [])
+          // replaced whenever the conversation changes. The list scroll offset
+          // is therefore kept outside it and handed back to the new DOM node.
+          useEffect(() => props.bindPaneScroll(scrollRef.current), [])
           // Rows can arrive after the first pass (a fresh page load), and an
-          // empty pane clamps the offset to the top. Only that clamped, top
+          // empty list clamps the offset to the top. Only that clamped, top
           // container needs the offset again: one the reader has already moved
           // is where they want it.
           useEffect(() => {
-            const node = paneRef.current
+            const node = scrollRef.current
             if (node === null || node === undefined) return
             if (typeof node.scrollTop !== 'number') return
-            if (node.scrollTop > 0 || paneScrollTop <= 0) return
-            node.scrollTop = paneScrollTop
+            if (node.scrollTop > 0 || listScrollTop <= 0) return
+            node.scrollTop = listScrollTop
           }, [state.tasks.length])
           useEffect(() => {
             const current = props.store.getSnapshot()
@@ -3295,7 +3311,7 @@ window.__ModuleLoader__.load({
           /** Everything a row needs that is identical across the whole pass. */
           const context = { props, state, groups, ids, sessions, statuses, now, current }
 
-          return h('div', { className: 'tsk-pane', ref: paneRef }, [
+          return h('div', { className: 'tsk-pane' }, [
             h('div', { key: 'head', className: 'tsk-head' }, [
               h('div', { key: 'main', className: 'tsk-head-main' }, [
                 h('h2', { key: 'title', className: 'tsk-title' }, props.t('title')),
@@ -3352,7 +3368,7 @@ window.__ModuleLoader__.load({
             state.error !== null
               ? h('div', { key: 'error', className: 'tsk-error' }, String(state.error))
               : null,
-            h('div', { key: 'body', className: 'tsk-body' }, [
+            h('div', { key: 'body', className: 'tsk-body', ref: scrollRef }, [
               state.status === 'loading' && state.tasks.length === 0
                 ? h('div', { key: 'loading', className: 'tsk-state' }, props.t('loading'))
                 : null,

@@ -18,8 +18,9 @@
  *   the tasks that hold the open conversation, opens a frame-level list of
  *   exactly those, and a click on one lands on that task with the board back;
  * - the board marks the rows the open conversation is on, and nothing else;
- * - the pane's scroll offset outlives the per-Session remount, a short-content
- *   clamp does not erase it, and one switch costs one Host read.
+ * - the pane is a fixed top, one scrolling task list and a fixed footer; only
+ *   the list owns the scroll offset, which outlives the per-Session remount, a
+ *   short-content clamp does not erase it, and one switch costs one Host read.
  */
 import assert from 'node:assert/strict'
 import { React, byAttribute, byClass, mount, textOf } from './react-shim.mjs'
@@ -94,6 +95,8 @@ let sessionList = { byId: {}, ids: [] }
 const sessionListeners = new Set()
 /** How many times the board asked the right sidebar to open its tab. */
 let openedTabs = 0
+/** Sessions the board asked the main area to display. */
+const openedSessions = []
 /** The tab type the board registered, so its guide entry can be checked. */
 let tabDefinition = null
 
@@ -141,7 +144,7 @@ const ctx = {
     },
   },
   workspaces: { list: { getSnapshot: () => ({ items: [], phase: 'ready' }) } },
-  uiWorkspace: { openSession: () => {} },
+  uiWorkspace: { openSession: (id) => { openedSessions.push(id) } },
 }
 
 module.apply(ctx)
@@ -157,18 +160,28 @@ assert.equal(dialogEntry.config.locale, 'task-board')
 
 /* ── one scrollbar, and it goes one way ────────────────────────────────── */
 
-// The host mounts the board into a scroll container of its own and gives the
-// tab body exactly that height, so the pane has to be exactly the box too —
-// otherwise the host scrolls as well and the board shows two bars. Sideways
-// there is nothing to reach, so a row that cannot fit is clipped rather than
+// The pane is a fixed-height column of three regions: a fixed top (title,
+// quick add, filters), the task list as the only scroll area, and a fixed
+// footer. The pane itself never scrolls; only `.tsk-body` does. The host mounts
+// the board into a scroll container of its own and gives the tab body exactly
+// that height, so the pane has to be exactly the box too — otherwise the host
+// scrolls as well and the board shows two bars. Sideways there is nothing to
+// reach, so the list clips and a row that cannot fit is clipped rather than
 // widening the board into a second (horizontal) scrollbar; that is why the row
 // controls overlay the row instead of holding a column of it.
 assert.match(injectedStyles, /\.tsk-pane\{[^}]*box-sizing:border-box/, 'the pane sizes itself border-box inside the host scroll container')
-assert.match(injectedStyles, /\.tsk-pane\{[^}]*overflow-x:hidden/, 'the pane must not scroll sideways')
+assert.match(injectedStyles, /\.tsk-pane\{[^}]*overflow:hidden/, 'the pane itself must not scroll in either direction')
+assert.match(injectedStyles, /\.tsk-body\{[^}]*flex:1 1 auto[^}]*min-height:0[^}]*overflow-y:auto[^}]*overflow-x:hidden/, 'the task list fills the space between the fixed regions and is the only vertical scroll area')
+assert.match(injectedStyles, /\.tsk-node\{[^}]*flex:none/, 'task rows keep their natural height so a long list overflows into the scrollbar')
+assert.match(injectedStyles, /\.tsk-head\{[^}]*flex:none/, 'the pane header stays fixed in height')
+assert.match(injectedStyles, /\.tsk-quick\{[^}]*flex:none/, 'the quick-add row stays fixed in height')
+assert.match(injectedStyles, /\.tsk-toolbar\{[^}]*flex:none/, 'the filter and search toolbar stays fixed in height')
+assert.match(injectedStyles, /\.tsk-foot\{[^}]*flex:none/, 'the footer stays pinned below the scrolling list')
+assert.match(injectedStyles, /\.tsk-pane>\.tsk-error\{[^}]*flex:none/, 'the error banner above the list does not shrink')
 // Absolutely positioned descendants (the `.tsk-sr` markers) take their
 // containing block from the nearest positioned ancestor. Without one inside the
-// pane they resolved to the host's tab body and escaped this scroll container's
-// clipping, which pushed that body into a second scrollbar beside ours.
+// pane they resolved to the host's tab body and escaped the pane's clipping,
+// which pushed that body into a second scrollbar beside the list's.
 assert.match(injectedStyles, /\.tsk-pane\{[^}]*position:relative/, 'the pane must contain its own absolutely positioned descendants')
 assert.match(injectedStyles, /\.tsk-row\{[^}]*position:relative/, 'row controls anchor to their own row')
 assert.match(injectedStyles, /\.tsk-actions\{[^}]*position:absolute/, 'row controls must not hold a column of the row')
@@ -501,6 +514,36 @@ assert.deepEqual(
 )
 sessionList = { byId: {}, ids: [] }
 assert.equal(face.readCurrentSession(), null, 'an empty list reads as nothing open')
+
+// An assignee is stored by Session id, and the list grows past any fixed
+// "recent" window. Every linkable Session must stay resolvable: dropping older
+// rows would paint their task lines as missing, disable them and show raw ids.
+const wideById = {}
+for (let index = 0; index < 120; index += 1) {
+  wideById['session-' + index] = { displayTitle: '会话 ' + index, updatedAt: index }
+}
+sessionList = { byId: wideById, ids: Object.keys(wideById) }
+const wideSessions = face.readSessions()
+assert.equal(wideSessions.length, 120, 'readSessions reads every linkable Session, not only the newest page')
+assert.equal(wideSessions[0].id, 'session-119', 'the full list stays newest first')
+assert.equal(wideSessions[wideSessions.length - 1].id, 'session-0')
+const tasksBeforeWide = store.getSnapshot().tasks
+store.set({
+  tasks: [{
+    id: 'task-old', title: '旧会话任务', parentId: null, status: 'todo', priority: 'medium',
+    due: null, note: '', assignees: ['session-0'], updatedAt: 1767225600000,
+  }],
+  loadedAt: Date.now(),
+})
+const wideBoard = mount(paneEntry.Component, { ...boardProps, readSessions: face.readSessions })
+const oldAssignee = byClass(wideBoard.tree, 'tsk-assignee-line')[0]
+assert.equal(oldAssignee.props.disabled, false, 'an assignee older than the newest sessions stays openable')
+assert.equal(oldAssignee.props.title.includes('会话 0'), true, 'the old assignee still resolves its title')
+assert.equal(byClass(wideBoard.tree, 'tsk-assignee-dot')[0].props.className, 'tsk-assignee-dot is-idle', 'a listed old Session is not painted as missing')
+oldAssignee.props.onClick()
+assert.equal(openedSessions[openedSessions.length - 1], 'session-0', 'clicking the old assignee opens that conversation')
+store.set({ tasks: tasksBeforeWide })
+sessionList = { byId: {}, ids: [] }
 
 // With nothing in the main area there is nothing to link, so the action stays
 // visible but disabled: a vanished control would read as a missing feature.
@@ -890,10 +933,26 @@ console.log('ok: the conversation header lists the tasks that hold it, and the b
 
 /* ── the board keeps its place when the conversation changes ───────────── */
 
+// Top, list and footer are siblings: the fixed regions never ride inside the
+// scroll container, and every task row lives inside it.
+const layoutTree = pane.rerender()
+const paneNode = byClass(layoutTree, 'tsk-pane')[0]
+const listNode = byClass(layoutTree, 'tsk-body')[0]
+const regions = paneNode.children.filter(child => child.tag !== undefined)
+const direct = className => regions.some(child => String(child.props.className || '').split(' ').includes(className))
+for (const region of ['tsk-head', 'tsk-quick', 'tsk-toolbar', 'tsk-foot']) {
+  assert.equal(direct(region), true, region + ' is a direct child of the pane')
+  assert.equal(byClass(listNode, region).length, 0, region + ' sits outside the scrolling task list')
+}
+assert.equal(direct('tsk-body'), true, 'the scrolling task list is a direct child of the pane')
+assert.ok(byClass(listNode, 'tsk-row').length > 0, 'task rows live inside the scrolling list')
+assert.equal(byClass(listNode, 'tsk-row').length, byClass(layoutTree, 'tsk-row').length, 'the scrolling list holds every task row')
+
 // The right column owns one tab body per Session, so switching conversations
-// replaces the pane and its DOM. The scroll offset has to outlive the
+// replaces the pane and its DOM. The list's scroll offset has to outlive the
 // component, or every switch sends the reader back to the top.
-assert.ok(byClass(pane.tree, 'tsk-pane')[0].props.ref !== undefined, 'the pane hands its scroll container to the memory')
+assert.equal(paneNode.props.ref, undefined, 'the pane itself is not the scroll container')
+assert.ok(listNode.props.ref !== undefined, 'the task list hands its scroll container to the memory')
 
 /** A scroll container with just the surface the pane uses. */
 function fakeScroller(top, scrollHeight = 900, clientHeight = 300) {

@@ -26,12 +26,18 @@ const PRIORITIES = ['high', 'medium', 'low']
 const LIMITS = { title: 500, note: 4000, assignees: 32 }
 /** Messages one transcript response carries, and the text budget behind them. */
 const TRANSCRIPT = { messages: 200, chars: 64000 }
-/** Chinese labels used only in tool text; stored values stay the English codes. */
+/** Chinese labels used only in model-facing text; stored values stay the English codes. */
 const STATUS_LABELS = { todo: '待办', active: '进行中', blocked: '受阻', done: '已完成' }
-/** Chinese priority labels used only in tool text. */
+/** Chinese priority labels used only in model-facing text. */
 const PRIORITY_LABELS = { high: '高', medium: '中', low: '低' }
 /** Rank behind the sibling order the board uses. */
 const PRIORITY_RANK = { high: 0, medium: 1, low: 2 }
+/** Prompt-context key for the open tasks this conversation holds. */
+const TASK_CONTEXT_NAME = 'task-board:assigned'
+/** Prompt-context position after the host's built-in runtime facts. */
+const TASK_CONTEXT_ORDER = 230
+/** Bounds for the task brief the model receives at each step. */
+const TASK_CONTEXT_LIMITS = { tasks: 20, title: 120, note: 120 }
 
 /**
  * Resolve the durable store path inside the installation's home directory.
@@ -220,6 +226,72 @@ function compareTasks(left, right) {
 }
 
 /**
+ * Order the open tasks one Session holds the way the conversation chip lists
+ * them: priority first, then deadline (none last), then most recently updated.
+ * @param left - first task.
+ * @param right - second task.
+ * @returns negative when the first task comes first.
+ */
+function compareAssignedTasks(left, right) {
+  const rank = (PRIORITY_RANK[left.priority] ?? 1) - (PRIORITY_RANK[right.priority] ?? 1)
+  if (rank !== 0) return rank
+  if (left.due !== right.due) {
+    if (left.due === null) return 1
+    if (right.due === null) return -1
+    return left.due < right.due ? -1 : 1
+  }
+  return right.updatedAt - left.updatedAt
+}
+
+/**
+ * Render the model-facing brief for the open tasks assigned to one Session.
+ * Titles and notes are user-written data: collapse them to one bounded line
+ * so they cannot add lines or swell the prompt.
+ * @param tasks - every task on the board, for the direct-child progress.
+ * @param sessionId - Session whose assignee links to read.
+ * @returns the brief, or an empty string when that Session holds no open task.
+ */
+function taskContextText(tasks, sessionId) {
+  if (typeof sessionId !== 'string' || sessionId.length === 0) return ''
+  const assigned = tasks.filter(task => task.status !== 'done'
+    && Array.isArray(task.assignees)
+    && task.assignees.includes(sessionId))
+  if (assigned.length === 0) return ''
+  assigned.sort(compareAssignedTasks)
+
+  const childTotal = new Map()
+  const childDone = new Map()
+  for (const task of tasks) {
+    if (task.parentId === null) continue
+    childTotal.set(task.parentId, (childTotal.get(task.parentId) ?? 0) + 1)
+    if (task.status === 'done') childDone.set(task.parentId, (childDone.get(task.parentId) ?? 0) + 1)
+  }
+
+  const shown = assigned.slice(0, TASK_CONTEXT_LIMITS.tasks)
+  const lines = shown.map((task) => {
+    const status = STATUS_LABELS[task.status] ?? task.status
+    const priority = PRIORITY_LABELS[task.priority] ?? task.priority
+    let line = `- [${status}/${priority}] ${inlineText(task.title, TASK_CONTEXT_LIMITS.title)}`
+    const facts = []
+    if (task.due !== null) facts.push(`截止 ${task.due}`)
+    const total = childTotal.get(task.id) ?? 0
+    if (total > 0) facts.push(`子任务 ${childDone.get(task.id) ?? 0}/${total} 已完成`)
+    if (task.note !== '') facts.push(`备注：${inlineText(task.note, TASK_CONTEXT_LIMITS.note)}`)
+    if (facts.length > 0) line += `（${facts.join('；')}）`
+    return line
+  })
+  if (assigned.length > shown.length) {
+    lines.push(`- ……另有 ${assigned.length - shown.length} 条未列出，可用 task_board_list 搜索。`)
+  }
+
+  return [
+    '【任务面板】当前对话负责、且尚未完成的任务如下（右侧「任务」面板由用户维护，任务变化后这份清单会自动刷新）：',
+    ...lines,
+    '收尾提醒：只有当本轮对话确实推进并完成了其中某条任务时，才在最终答复末尾用一句话提醒用户核对是否已在任务面板把它标为完成；不确定，或本轮没有对应的任务工作，就不要提。你不能修改任务状态，也不要声称已经完成或已勾选。',
+  ].join('\n')
+}
+
+/**
  * Flatten tasks into board order with a depth for indentation.
  * @param tasks - tasks to order; a task whose parent is absent counts as a root.
  * @returns tree rows, parents before their children.
@@ -375,6 +447,8 @@ export function apply(ctx) {
 
   /** @type {{ version: number, tasks: object[] } | null} */
   let state = null
+  /** The first store read, shared while it is in flight. */
+  let loading = null
   /** Serialized writes, so two quick requests cannot interleave. */
   let queue = Promise.resolve()
 
@@ -384,19 +458,26 @@ export function apply(ctx) {
    */
   async function readState() {
     if (state !== null) return state
-    let tasks = []
-    try {
-      const parsed = JSON.parse(await readFile(storeFile(), 'utf8'))
-      if (Array.isArray(parsed.tasks)) {
-        tasks = parsed.tasks.map(readStoredTask).filter(task => task !== undefined)
-      }
-    } catch {
-      // A first run has no file yet; a damaged file starts from an empty board
-      // instead of blocking every later read.
-      tasks = []
+    if (loading === null) {
+      loading = (async () => {
+        let tasks = []
+        try {
+          const parsed = JSON.parse(await readFile(storeFile(), 'utf8'))
+          if (Array.isArray(parsed.tasks)) {
+            tasks = parsed.tasks.map(readStoredTask).filter(task => task !== undefined)
+          }
+        } catch {
+          // A first run has no file yet; a damaged file starts from an empty board
+          // instead of blocking every later read.
+          tasks = []
+        }
+        state = { version: 1, tasks: repairParents(tasks) }
+        return state
+      })().finally(() => {
+        loading = null
+      })
     }
-    state = { version: 1, tasks: repairParents(tasks) }
-    return state
+    return loading
   }
 
   /**
@@ -600,15 +681,25 @@ export function apply(ctx) {
       '在对话里生成一张「新建待办」卡片，把想建的待办预填进去（标题、优先级、截止日期、备注、父任务）。'
       + '是否真的创建由用户点卡片上的「创建」决定：本工具不写入任何数据，用户确认前不要声称任务已建好。'
       + '用户说「建个待办」「记一下」「提醒我」时用它，不要另生成表单让用户再提交一轮。'
-      + '一次只提议一条，多条就调用多次。',
+      + '对话中发现需要后续处理、但本轮不会解决的问题（包括你指出后搁置的缺陷、待改进处）时，'
+      + '也在回复末尾主动提议建卡：先用 task_board_list 按关键词查重，已有任务能覆盖就提那条、不要重复建卡，'
+      + '并在回复里用一两句用户能懂的话说明要记下什么、为什么。'
+      + '已经解决、只是背景信息或马上就会动手的事项不要建卡；同一问题用户拒绝过就不再提。'
+      + '一次调用只提一条；同一轮有几个彼此独立的待办，就分别多次调用，每个问题各排一张卡片、由用户分别确认，不要合并成一条，也不要只提第一个。',
     parameters: {
       type: 'object',
       additionalProperties: false,
       properties: {
-        title: { type: 'string', description: '预填标题；用户可以再改，留空则卡片打开时是空的' },
+        title: {
+          type: 'string',
+          description: '预填标题：用用户能看懂的现象或想要的结果来写，优先描述用户遇到什么，不写内部字段名、枚举值、函数名、文件路径或根因分析。例如写「事业单位抬头开票申请提交会被拒绝」，不要写「titleType 枚举漏 institution」。用户可以再改，留空则卡片打开时是空的',
+        },
         priority: { type: 'string', enum: ['high', 'medium', 'low'], description: '预填优先级，默认 medium' },
         due: { type: 'string', description: '预填截止日期，格式 YYYY-MM-DD；省略表示没有截止日期' },
-        note: { type: 'string', description: '预填备注：背景、下一步或验收标准' },
+        note: {
+          type: 'string',
+          description: '预填备注：写给用户看。先写现在会出现什么现象、对用户有什么影响，再写「改完后的结果」；不要只贴根因、代码位置或修法，必要的技术定位放最后简短说明。例如「现在：…。改完后的结果：…」',
+        },
         parentId: { type: 'string', description: '父任务 id（来自 task_board_list），把新待办挂成子任务' },
       },
     },
@@ -666,6 +757,33 @@ export function apply(ctx) {
 
   ctx.tools.register(listTasksTool)
   ctx.tools.register(proposeTaskTool)
+
+  // Let the model see the tasks this conversation holds without calling a tool.
+  // The provider reads the same in-memory board as the panel and tools, so a
+  // link, edit or tick shows up at the next admitted step. Optional injection
+  // keeps the board working on hosts that lack the prompt-context service.
+  ctx.inject(['systemPrompt'], (scope) => {
+    if (typeof scope.systemPrompt.context !== 'function') return
+    scope.systemPrompt.context({
+      name: TASK_CONTEXT_NAME,
+      order: TASK_CONTEXT_ORDER,
+      interpolate: false,
+      text: ({ agent, session }) => {
+        if (state === null) return ''
+        const sessionId = agent?.session?.id ?? session?.id
+        return taskContextText(state.tasks, sessionId)
+      },
+    })
+  })
+
+  // The loop assembles before `agent/pre-step` and refreshes runtime context
+  // after it, so awaiting the store here still lands on the first admitted
+  // step. The warm-up covers paths that never emit the event.
+  ctx.on('agent/pre-step', async (_preStep, next) => {
+    await readState()
+    return next()
+  })
+  void readState()
 
   ctx.effect(() => ctx.webServer.register({
     kind: 'prefix',
