@@ -72,7 +72,7 @@ window.__ModuleLoader__.load({
      * loaded, so after an update the footer is how either side can tell whether
      * the page is running the new half or a stale one.
      */
-    const VERSION = '4.9.0'
+    const VERSION = '4.10.0'
 
     const DICT = {
       zh: {
@@ -190,10 +190,22 @@ window.__ModuleLoader__.load({
         cardCreate: '创建',
         cardCreating: '创建中…',
         cardCreated: '已创建',
-        cardCreatedHint: '完成状态回右侧面板勾选，助手不能改',
+        cardCreatedHint: '完成状态可在任务面板勾选；助手要标完成时会递一张确认卡片，由你点确认',
         cardOpenBoard: '打开任务面板',
         cardCanceled: '已取消，没有创建任何待办。',
         cardTitleRequired: '先填标题再创建',
+        doneCardTitle: '确认完成这项待办？',
+        doneCardHint: '助手建议把这条任务标为完成；你点「标为完成」后才会改状态',
+        doneCardReason: '推荐理由',
+        doneCardConfirm: '标为完成',
+        doneCardConfirming: '标记中…',
+        doneCardConfirmed: '已标为完成',
+        doneCardConfirmedHint: '任务状态已改为已完成。',
+        doneCardAlreadyDone: '任务已经完成',
+        doneCardAlreadyDoneHint: '这条任务已经是已完成状态，不需要再确认。',
+        doneCardCancel: '还没完成',
+        doneCardCanceled: '先不完成',
+        doneCardCanceledHint: '任务状态没有变化，仍是未完成。',
         linkedTasksPeekTitle: '本对话的任务',
         linkedTasksPrefix: '本对话 ',
         linkedTasksSuffix: ' 个任务',
@@ -330,10 +342,22 @@ window.__ModuleLoader__.load({
         cardCreate: 'Create',
         cardCreating: 'Creating…',
         cardCreated: 'Created',
-        cardCreatedHint: 'Change its status in the board; the agent cannot',
+        cardCreatedHint: 'Change its status in the board; the agent can only ask you to confirm a done card',
         cardOpenBoard: 'Open the board',
         cardCanceled: 'Canceled — nothing was created.',
         cardTitleRequired: 'Add a title first',
+        doneCardTitle: 'Mark this task as done?',
+        doneCardHint: 'The agent suggests this is finished. Nothing changes until you press “Mark done”.',
+        doneCardReason: 'Recommendation reason',
+        doneCardConfirm: 'Mark done',
+        doneCardConfirming: 'Marking…',
+        doneCardConfirmed: 'Marked done',
+        doneCardConfirmedHint: 'The task status is now Done.',
+        doneCardAlreadyDone: 'Already done',
+        doneCardAlreadyDoneHint: 'This task is already Done; no confirmation is needed.',
+        doneCardCancel: 'Not yet',
+        doneCardCanceled: 'Not marked done',
+        doneCardCanceledHint: 'The task is unchanged and still open.',
         linkedTasksPeekTitle: 'Tasks in this conversation',
         linkedTasksPrefix: 'This conversation: ',
         linkedTasksSuffix: ' tasks',
@@ -558,6 +582,8 @@ window.__ModuleLoader__.load({
 
     /** Wire name of the Host tool that offers a new-task card. */
     const PROPOSE_TOOL = 'task_board_propose'
+    /** Wire name of the Host tool that offers a completion-confirmation card. */
+    const PROPOSE_DONE_TOOL = 'task_board_propose_done'
     /** Turn-data key this plugin publishes for the end-of-turn card. */
     const PROPOSAL_KEY = 'taskBoard'
 
@@ -570,7 +596,8 @@ window.__ModuleLoader__.load({
       kind: PROPOSAL_KEY,
       match(event) {
         if (event.type === 'turn/start') return { id: String(event.data.turn), role: 'start' }
-        if (event.type === 'tool/call' && event.data.name === PROPOSE_TOOL) {
+        if (event.type === 'tool/call'
+          && (event.data.name === PROPOSE_TOOL || event.data.name === PROPOSE_DONE_TOOL)) {
           return { id: String(event.data.turn), role: 'update' }
         }
         if (event.type === 'tool/result') return { id: String(event.data.turn), role: 'update' }
@@ -593,15 +620,25 @@ window.__ModuleLoader__.load({
         if (!state.calls.has(callId)) return state
         const meta = match.event.data.meta
         if (meta === null || typeof meta !== 'object') return state
-        const proposal = {
+        const common = {
           callId,
           title: typeof meta.title === 'string' ? meta.title : '',
           priority: typeof meta.priority === 'string' ? meta.priority : 'medium',
           due: typeof meta.due === 'string' ? meta.due : '',
-          note: typeof meta.note === 'string' ? meta.note : '',
-          parentId: typeof meta.parentId === 'string' ? meta.parentId : '',
-          parentTitle: typeof meta.parentTitle === 'string' ? meta.parentTitle : '',
         }
+        const proposal = meta.kind === 'complete'
+          ? Object.assign(common, {
+              kind: 'complete',
+              taskId: typeof meta.taskId === 'string' ? meta.taskId : '',
+              status: typeof meta.status === 'string' ? meta.status : 'todo',
+              reason: typeof meta.reason === 'string' ? meta.reason : '',
+            })
+          : Object.assign(common, {
+              kind: 'create',
+              note: typeof meta.note === 'string' ? meta.note : '',
+              parentId: typeof meta.parentId === 'string' ? meta.parentId : '',
+              parentTitle: typeof meta.parentTitle === 'string' ? meta.parentTitle : '',
+            })
         const known = state.proposals.findIndex(item => item.callId === callId)
         const proposals = state.proposals.slice()
         if (known >= 0) proposals[known] = proposal
@@ -873,6 +910,10 @@ window.__ModuleLoader__.load({
       '.tsk-card-input:focus-visible,.tsk-card-select:focus-visible,.tsk-card-date:focus-visible,.tsk-card-textarea:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:-1px;}',
       '.tsk-card-parent{font-size:11px;color:var(--dsw-alias-label-secondary);}',
       '.tsk-card-parent-trigger{display:flex;align-items:center;justify-content:flex-start;text-align:left;cursor:pointer;}',
+      '.tsk-card-task{display:flex;flex-direction:column;gap:5px;padding:8px 9px;border:1px solid var(--dsw-alias-border-l1);border-radius:7px;background:var(--dsw-alias-bg-overlay);}',
+      '.tsk-card-task-row{display:flex;align-items:center;flex-wrap:wrap;gap:5px;min-width:0;}',
+      '.tsk-card-task-title{font-size:12.5px;font-weight:600;line-height:18px;word-break:break-word;}',
+      '.tsk-card-reason{font-size:11.5px;line-height:17px;color:var(--dsw-alias-label-secondary);white-space:pre-wrap;word-break:break-word;}',
       '.tsk-picker-row.is-selected{color:var(--dsw-alias-brand-primary);font-weight:600;}',
       '.tsk-card-actions{display:flex;align-items:center;justify-content:flex-end;gap:7px;}',
       '.tsk-card-actions .tsk-btn{height:28px;padding:0 12px;}',
@@ -1338,6 +1379,23 @@ window.__ModuleLoader__.load({
             error: null,
           })
           return payload.created
+        }
+
+        /**
+         * Mark one task done from a conversation card and refresh the shared
+         * board. The card is the confirmation: this PATCH is the same write the
+         * task panel sends when the user clicks the task's circle.
+         * @param taskId - task the card points at.
+         * @returns the updated task.
+         */
+        async function completeFromCard(taskId) {
+          const payload = await call(ENDPOINT + '/' + encodeURIComponent(taskId), 'PATCH', { status: 'done' })
+          store.set({
+            tasks: Array.isArray(payload.tasks) ? payload.tasks : store.getSnapshot().tasks,
+            loadedAt: Date.now(),
+            error: null,
+          })
+          return payload.updated ?? store.getSnapshot().tasks.find(task => task.id === taskId)
         }
 
         /**
@@ -1878,6 +1936,7 @@ window.__ModuleLoader__.load({
           load,
           create,
           createFromCard,
+          completeFromCard,
           createSelectionSubtask,
           update,
           remove,
@@ -2613,6 +2672,126 @@ window.__ModuleLoader__.load({
         }
 
         /**
+         * The "confirm done" card. The agent only suggests it; the click on
+         * 「标为完成」 is the write — the same PATCH the panel's circle sends.
+         * @param props - the folded completion proposal, card identity and face.
+         * @returns the card.
+         */
+        function CompleteCardView(props) {
+          const meta = props.meta
+          const t = props.t
+          const store = props.store === undefined || props.store === null ? null : props.store
+          const board = useSyncExternalStore(
+            store === null ? noSubscribe : store.subscribe,
+            store === null ? () => EMPTY_BOARD : store.getSnapshot,
+          )
+          const receiptKey = typeof props.callId === 'string' && props.callId.length > 0
+            ? CARD_RECEIPT_PREFIX + props.callId
+            : null
+          const [receipt, setReceipt] = useState(() => readCardReceipt(receiptKey))
+          const [canceled, setCanceled] = useState(false)
+          const [busy, setBusy] = useState(false)
+          const [error, setError] = useState(null)
+
+          useEffect(() => {
+            if (store === null || typeof props.load !== 'function') return
+            if (board.loadedAt === 0 || Date.now() - board.loadedAt > STALE_MS) void props.load()
+          }, [])
+
+          const live = store === null ? null : (board.tasks.find(task => task.id === meta.taskId) ?? null)
+          const title = live !== null && typeof live.title === 'string'
+            ? live.title
+            : (typeof meta.title === 'string' ? meta.title : '')
+          const status = live !== null ? live.status : (typeof meta.status === 'string' ? meta.status : 'todo')
+          const priority = live !== null ? live.priority : (typeof meta.priority === 'string' ? meta.priority : 'medium')
+          const dueValue = live !== null ? live.due : meta.due
+          const due = typeof dueValue === 'string' && dueValue.length > 0 ? dueValue : null
+          const reason = typeof meta.reason === 'string' ? meta.reason : ''
+          const rows = []
+          const openBoard = typeof props.openBoard === 'function'
+            ? h('div', { key: 'actions', className: 'tsk-card-actions' },
+              h('button', { type: 'button', className: 'tsk-btn', onClick: () => props.openBoard() }, t('cardOpenBoard')))
+            : null
+
+          /** Send the confirmation through the same task route the panel uses. */
+          async function submit() {
+            if (busy) return
+            setBusy(true)
+            setError(null)
+            try {
+              const task = await props.completeFromCard(meta.taskId)
+              const saved = {
+                id: typeof task?.id === 'string' ? task.id : meta.taskId,
+                title: typeof task?.title === 'string' ? task.title : title,
+              }
+              writeCardReceipt(receiptKey, saved)
+              setReceipt(saved)
+            } catch (failure) {
+              setError(messageOf(failure))
+            } finally {
+              setBusy(false)
+            }
+          }
+
+          if (receipt !== null) {
+            rows.push(h('div', { key: 'state', className: 'tsk-card-state' }, [
+              h('div', { key: 'title', className: 'tsk-card-state-title is-created' }, t('doneCardConfirmed') + ' · ' + receipt.title),
+              h('div', { key: 'detail', className: 'tsk-card-detail' }, t('doneCardConfirmedHint')),
+            ]))
+            if (openBoard !== null) rows.push(openBoard)
+            return h('div', { className: 'tsk-card' }, rows)
+          }
+          if (live !== null && live.status === 'done') {
+            rows.push(h('div', { key: 'state', className: 'tsk-card-state' }, [
+              h('div', { key: 'title', className: 'tsk-card-state-title is-created' }, t('doneCardAlreadyDone') + ' · ' + title),
+              h('div', { key: 'detail', className: 'tsk-card-detail' }, t('doneCardAlreadyDoneHint')),
+            ]))
+            if (openBoard !== null) rows.push(openBoard)
+            return h('div', { className: 'tsk-card' }, rows)
+          }
+          if (canceled) {
+            rows.push(h('div', { key: 'state', className: 'tsk-card-state' }, [
+              h('div', { key: 'title', className: 'tsk-card-state-title' }, t('doneCardCanceled')),
+              h('div', { key: 'detail', className: 'tsk-card-detail' }, t('doneCardCanceledHint')),
+            ]))
+            return h('div', { className: 'tsk-card' }, rows)
+          }
+
+          rows.push(h('div', { key: 'head', className: 'tsk-card-head' }, [
+            h('div', { key: 'title', className: 'tsk-card-title' }, t('doneCardTitle')),
+            h('div', { key: 'hint', className: 'tsk-card-hint' }, t('doneCardHint')),
+          ]))
+          rows.push(h('div', { key: 'task', className: 'tsk-card-task' }, [
+            h('div', { key: 'row', className: 'tsk-card-task-row' }, [
+              h('span', { key: 'title', className: 'tsk-card-task-title' }, title),
+              statusChip(props, status),
+              priorityChip(props, priority),
+              dueChip(props, { status, due }, Date.now()),
+            ]),
+            reason.length === 0
+              ? null
+              : h('div', { key: 'reason', className: 'tsk-card-reason' }, t('doneCardReason') + '：' + reason),
+          ]))
+          if (error !== null) rows.push(h('div', { key: 'error', className: 'tsk-error' }, error))
+          rows.push(h('div', { key: 'actions', className: 'tsk-card-actions' }, [
+            h('button', {
+              key: 'cancel',
+              type: 'button',
+              className: 'tsk-btn',
+              onClick: () => setCanceled(true),
+            }, t('doneCardCancel')),
+            h('button', {
+              key: 'confirm',
+              type: 'button',
+              className: 'tsk-btn is-primary',
+              disabled: busy,
+              onClick: () => { void submit() },
+            }, busy ? t('doneCardConfirming') : t('doneCardConfirm')),
+          ]))
+          return h('div', { className: 'tsk-card' }, rows)
+        }
+
+        /**
          * The end of a Turn: one card per task the assistant offered there. The
          * cards sit after the closing message, so a confirmation looks like the
          * last thing in the conversation instead of a tool-call detail.
@@ -2630,19 +2809,31 @@ window.__ModuleLoader__.load({
           const proposals = data !== undefined && data !== null && Array.isArray(data.proposals)
             ? data.proposals
             : []
-          if (proposals.length === 0) return null
-          return h('div', { className: 'tsk-tail' }, proposals.map(proposal => h(TaskCardView, {
-            key: proposal.callId,
-            meta: proposal,
-            callId: proposal.callId,
-            sessionId,
-            sessionTitle,
-            t: props.t,
-            store: props.store,
-            load: props.load,
-            createFromCard: props.createFromCard,
-            openBoard: props.openBoard,
-          })))
+          const cards = proposals.filter(proposal => proposal.kind !== 'complete' || proposal.taskId.length > 0)
+          if (cards.length === 0) return null
+          return h('div', { className: 'tsk-tail' }, cards.map(proposal => proposal.kind === 'complete'
+            ? h(CompleteCardView, {
+                key: proposal.callId,
+                meta: proposal,
+                callId: proposal.callId,
+                t: props.t,
+                store: props.store,
+                load: props.load,
+                completeFromCard: props.completeFromCard,
+                openBoard: props.openBoard,
+              })
+            : h(TaskCardView, {
+                key: proposal.callId,
+                meta: proposal,
+                callId: proposal.callId,
+                sessionId,
+                sessionTitle,
+                t: props.t,
+                store: props.store,
+                load: props.load,
+                createFromCard: props.createFromCard,
+                openBoard: props.openBoard,
+              })))
         }
 
         /**

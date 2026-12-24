@@ -278,7 +278,7 @@ function taskContextText(tasks, sessionId) {
     if (total > 0) facts.push(`子任务 ${childDone.get(task.id) ?? 0}/${total} 已完成`)
     if (task.note !== '') facts.push(`备注：${inlineText(task.note, TASK_CONTEXT_LIMITS.note)}`)
     if (facts.length > 0) line += `（${facts.join('；')}）`
-    return line
+    return `${line} · id=${task.id}`
   })
   if (assigned.length > shown.length) {
     lines.push(`- ……另有 ${assigned.length - shown.length} 条未列出，可用 task_board_list 搜索。`)
@@ -287,7 +287,7 @@ function taskContextText(tasks, sessionId) {
   return [
     '【任务面板】当前对话负责、且尚未完成的任务如下（右侧「任务」面板由用户维护，任务变化后这份清单会自动刷新）：',
     ...lines,
-    '收尾提醒：只有当本轮对话确实推进并完成了其中某条任务时，才在最终答复末尾用一句话提醒用户核对是否已在任务面板把它标为完成；不确定，或本轮没有对应的任务工作，就不要提。你不能修改任务状态，也不要声称已经完成或已勾选。',
+    '收尾提醒：只有当本轮对话确实推进并完成了其中某条任务时，才用 task_board_propose_done 在最终答复末尾递一张「确认完成」卡片（taskId 用清单里的 id，reason 用一句用户能看懂的话说明本轮完成了什么），由用户决定是否标为完成；不确定或本轮没有对应的任务工作，就不要提。你不能修改任务状态，也不要声称已经完成或已勾选。',
   ].join('\n')
 }
 
@@ -606,7 +606,7 @@ export function apply(ctx) {
     name: 'task_board_list',
     description:
       '读取任务面板（右侧栏「任务」页签）里的待办：默认只列未完成，可按标题或备注搜索，返回 id、标题、状态、优先级、截止日期和备注摘要。'
-      + '只读，不会修改任何任务；完成状态只能由用户在右侧面板里改。',
+      + '只读，不会修改任何任务；完成状态只能由用户确认：在任务面板勾选，或点助手递来的「确认完成」卡片。',
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -755,8 +755,77 @@ export function apply(ctx) {
     },
   }
 
+  /**
+   * Offer to mark one existing task done. Nothing is written here: the user's
+   * click on the card's confirm button is what changes the task's status.
+   */
+  const proposeDoneTool = {
+    name: 'task_board_propose_done',
+    description:
+      '在对话末尾打开一张「确认完成」卡片，推荐把一条已有任务标为完成。'
+      + '本工具只提议、不写任何数据：用户点卡片上的「标为完成」后，才会经和面板同一条任务路由把状态改为已完成。'
+      + '当本轮对话确实推进并完成了本对话负责的某条任务、且它尚未完成时用它；taskId 用任务上下文每行末尾的 id（或 task_board_list 返回的 id）。'
+      + '只是有点进展、还不确定是否做完时不要递卡。'
+      + '一次只提一条；几条都确实完成就分别调用，每条一张卡片。'
+      + 'reason 要写给用户看：用一句话说清本轮达成了什么结果，不要只写文件名、字段名、代码改法或根因。',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['taskId'],
+      properties: {
+        taskId: { type: 'string', description: '要推荐标为完成的任务 id：来自任务上下文每行末尾的 id，或 task_board_list 的返回' },
+        reason: { type: 'string', description: '可选：推荐理由，写给用户看，用一句话说本轮已经达成什么结果、怎么验证的；不写内部字段名、文件名、函数名或根因' },
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['taskId', 'title', 'status', 'priority', 'due', 'reason', 'text'],
+        properties: {
+          taskId: { type: 'string' },
+          title: { type: 'string' },
+          status: { type: 'string' },
+          priority: { type: 'string' },
+          due: { type: 'string' },
+          reason: { type: 'string' },
+          text: { type: 'string' },
+        },
+      },
+      render: (_args, value) => [{ type: 'text', text: value?.text ?? '' }],
+      presentationMeta: (_args, value) => ({
+        kind: 'complete',
+        taskId: value.taskId,
+        title: value.title,
+        status: value.status,
+        priority: value.priority,
+        due: value.due,
+        reason: value.reason,
+      }),
+    },
+    async execute(args = {}) {
+      const taskId = typeof args.taskId === 'string' ? args.taskId.trim() : ''
+      if (taskId.length === 0) throw new Error('taskId 必填：用任务上下文每行末尾的 id，或先调 task_board_list')
+      const reason = optionalText(args.reason, 300) ?? ''
+      const live = await readState()
+      const task = live.tasks.find(item => item.id === taskId)
+      if (task === undefined) throw new Error('任务不存在；先用 task_board_list 核对 id')
+      if (task.status === 'done') throw new Error('任务已经是已完成状态，不需要再提议')
+      return {
+        taskId: task.id,
+        title: task.title,
+        status: task.status,
+        priority: task.priority,
+        due: task.due ?? '',
+        reason,
+        text: `已生成「确认完成」卡片：${task.title}。是否标为完成由你在卡片上点「标为完成」决定。`,
+      }
+    },
+  }
+
   ctx.tools.register(listTasksTool)
   ctx.tools.register(proposeTaskTool)
+  ctx.tools.register(proposeDoneTool)
 
   // Let the model see the tasks this conversation holds without calling a tool.
   // The provider reads the same in-memory board as the panel and tools, so a

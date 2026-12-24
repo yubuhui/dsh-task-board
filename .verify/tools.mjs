@@ -3,9 +3,10 @@
  * context, capture the tools and the board route, and drive them against a
  * temporary `DSH_HOME` so the user's real board is never touched.
  *
- * The contract under test: the agent may read the board and may open a
- * "new task" card, but only the user's click (the same route the panel uses)
- * writes a task. There is no tool that changes a task's status.
+ * The contract under test: the agent may read the board, open a "new task"
+ * card, and offer a "confirm done" card; only the user's click (the same
+ * routes the panel uses) writes a task or marks it done. There is no tool
+ * that changes a task's status by itself.
  */
 import assert from 'node:assert/strict'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
@@ -97,7 +98,7 @@ const ctx = {
 
 apply(ctx)
 
-assert.deepEqual([...tools.keys()].sort(), ['task_board_list', 'task_board_propose'])
+assert.deepEqual([...tools.keys()].sort(), ['task_board_list', 'task_board_propose', 'task_board_propose_done'])
 assert.ok(inject.includes('tools'), 'the Host half must declare the tools service')
 assert.equal(routes.length, 1, 'the board route must still be registered')
 assert.ok(promptContext, 'the Host half must register a prompt context for assigned tasks')
@@ -115,18 +116,24 @@ assert.deepEqual(preStep, { kind: 'enter' }, 'the prompt loader must not alter t
 const initialBrief = promptContext.text({ session: { id: 'session-a' } })
 assert.match(initialBrief, /^【任务面板】/)
 assert.match(initialBrief, /瀛络小程序/)
+assert.match(initialBrief, /^- \[待办\/中\] 瀛络小程序 · id=parent-1$/m, 'each brief row carries the id the completion tool takes')
 assert.match(initialBrief, /收尾提醒/)
 assert.match(initialBrief, /最终答复末尾/)
 assert.match(initialBrief, /标为完成/)
 assert.match(initialBrief, /不能修改任务状态/)
+assert.match(initialBrief, /task_board_propose_done/)
+assert.match(initialBrief, /「确认完成」卡片/)
+assert.match(initialBrief, /taskId 用清单里的 id/)
+assert.match(initialBrief, /由用户决定是否标为完成/)
 assert.equal(promptContext.text({ agent: { session: { id: 'session-a' } } }), initialBrief)
 assert.equal(promptContext.text({ session: { id: 'session-b' } }), '', 'a Session only sees tasks assigned to itself')
 assert.equal(promptContext.text({}), '', 'an assembly without a Session contributes no tasks')
 
 const list = tools.get('task_board_list')
 const propose = tools.get('task_board_propose')
+const proposeDone = tools.get('task_board_propose_done')
 
-for (const tool of [list, propose]) {
+for (const tool of [list, propose, proposeDone]) {
   assert.equal(tool.parameters.type, 'object')
   assert.equal(tool.output.schema.type, 'object')
   assert.equal(typeof tool.output.render, 'function')
@@ -149,6 +156,16 @@ assert.match(propose.parameters.properties.title.description, /事业单位抬�
 assert.match(propose.parameters.properties.note.description, /先写现在会出现什么现象/)
 assert.match(propose.parameters.properties.note.description, /改完后的结果/)
 assert.match(propose.parameters.properties.note.description, /不要只贴根因、代码位置或修法/)
+
+assert.match(proposeDone.description, /「确认完成」卡片/)
+assert.match(proposeDone.description, /只提议、不写任何数据/)
+assert.match(proposeDone.description, /用户点卡片上的「标为完成」/)
+assert.match(proposeDone.description, /一次只提一条；几条都确实完成就分别调用/)
+assert.match(proposeDone.description, /reason 要写给用户看/)
+assert.match(proposeDone.parameters.properties.taskId.description, /任务上下文每行末尾的 id/)
+assert.match(proposeDone.parameters.properties.reason.description, /写给用户看/)
+assert.deepEqual(proposeDone.parameters.required, ['taskId'])
+assert.match(list.description, /「确认完成」卡片/)
 
 assert.ok(!tools.has('task_board_update'), 'the agent must not be able to change a task')
 assert.ok(!tools.has('task_board_create'), 'creating is a card the user confirms, not a tool side effect')
@@ -283,7 +300,8 @@ async function addTask(fields) {
 assert.ok(!briefOf('session-a').includes('写周报'))
 let changed = await api('PATCH', `/plugin/task-board/tasks/${payload.created.id}`, { assignees: ['session-a'] })
 assert.equal(changed.status, 200)
-assert.match(briefOf('session-a'), /- \[待办\/高\] 写周报（截止 2026-11-20；备注：周五前提交）/)
+assert.ok(briefOf('session-a').includes(
+  `- [待办/高] 写周报（截止 2026-11-20；备注：周五前提交） · id=${payload.created.id}`))
 
 changed = await api('PATCH', `/plugin/task-board/tasks/${payload.created.id}`, { status: 'done' })
 assert.equal(changed.status, 200)
@@ -295,10 +313,10 @@ assert.ok(!briefOf('session-a').includes('写周报'), 'unlinking a Session remo
 
 // Priority, deadline and direct-child progress are enough for the model to
 // judge whether this turn is the one that should ask about completion.
-await addTask({
+const earlier = await addTask({
   title: '更早截止的高优先级', status: 'blocked', priority: 'high', due: '2026-12-27', assignees: ['session-a'],
 })
-await addTask({
+const active = await addTask({
   title: '先做的高优先级', status: 'active', priority: 'high', due: '2026-12-28',
   note: '第一行\n第二行', assignees: ['session-a'],
 })
@@ -337,9 +355,9 @@ assert.ok(briefOf('session-b').includes('两个会话共同负责'))
 assert.ok(reminder.indexOf('更早截止的高优先级') < reminder.indexOf('先做的高优先级'))
 assert.ok(reminder.indexOf('先做的高优先级') < reminder.indexOf('有子任务的大任务'))
 assert.ok(reminder.indexOf('有子任务的大任务') < reminder.indexOf('低优先级但很早截止'))
-assert.ok(reminder.includes('- [进行中/高] 先做的高优先级（截止 2026-12-28；备注：第一行 第二行）'))
-assert.ok(reminder.includes('- [待办/高] 有子任务的大任务（截止 2026-12-30；子任务 1/2 已完成）'))
-assert.ok(reminder.includes('- [受阻/高] 更早截止的高优先级（截止 2026-12-27）'))
+assert.ok(reminder.includes(`- [进行中/高] 先做的高优先级（截止 2026-12-28；备注：第一行 第二行） · id=${active.id}`))
+assert.ok(reminder.includes(`- [待办/高] 有子任务的大任务（截止 2026-12-30；子任务 1/2 已完成） · id=${parentTask.id}`))
+assert.ok(reminder.includes(`- [受阻/高] 更早截止的高优先级（截止 2026-12-27） · id=${earlier.id}`))
 
 // Same priority and no deadline: recency decides, and a route edit is visible
 // at the very next assembly without a reload.
@@ -381,6 +399,40 @@ assert.ok(batchBrief.includes('批量-20'))
 assert.ok(!batchBrief.includes('批量-21'))
 assert.match(batchBrief, /另有 5 条未列出，可用 task_board_list 搜索/)
 assert.equal((batchBrief.match(/^- \[/gm) ?? []).length, 20, 'the brief shows at most 20 tasks')
+
+// --- Completion is a user-confirmed proposal, never a tool side effect ---
+const doneCandidate = await addTask({
+  title: '已经完成但还待确认的任务', status: 'active', priority: 'medium', assignees: ['session-a'],
+})
+assert.ok(briefOf('session-a').includes(` · id=${doneCandidate.id}`), 'the brief carries the id the completion tool takes')
+const boardBeforeDoneProposal = readFileSync(storePath, 'utf8')
+const doneProposal = await proposeDone.execute({
+  taskId: doneCandidate.id,
+  reason: '本轮已经补齐功能并通过全部验证，可以标为完成了',
+})
+assertOutput(proposeDone, doneProposal)
+assert.equal(doneProposal.taskId, doneCandidate.id)
+assert.equal(doneProposal.title, doneCandidate.title)
+assert.equal(doneProposal.status, 'active')
+assert.equal(doneProposal.priority, 'medium')
+assert.equal(doneProposal.due, '')
+assert.match(doneProposal.reason, /补齐功能/)
+assert.match(doneProposal.text, /是否标为完成由你在卡片上点「标为完成」决定/)
+assert.equal(readFileSync(storePath, 'utf8'), boardBeforeDoneProposal, 'proposing completion must not write the board')
+
+const doneMeta = proposeDone.output.presentationMeta({}, doneProposal)
+assert.deepEqual(Object.keys(doneMeta).sort(), ['due', 'kind', 'priority', 'reason', 'status', 'taskId', 'title'])
+assert.equal(doneMeta.kind, 'complete')
+assert.equal(doneMeta.taskId, doneCandidate.id)
+
+await assert.rejects(() => proposeDone.execute({}), /taskId 必填/)
+await assert.rejects(() => proposeDone.execute({ taskId: 'missing-task' }), /任务不存在/)
+
+const confirmedDone = await api('PATCH', `/plugin/task-board/tasks/${doneCandidate.id}`, { status: 'done' })
+assert.equal(confirmedDone.status, 200)
+assert.equal(confirmedDone.body.updated.status, 'done')
+assert.ok(!briefOf('session-a').includes('已经完成但还待确认的任务'), 'a confirmed task leaves the brief')
+await assert.rejects(() => proposeDone.execute({ taskId: doneCandidate.id }), /已经是已完成状态/)
 
 console.log('tools:', [...tools.keys()].join(', '))
 console.log('--- list text ---')

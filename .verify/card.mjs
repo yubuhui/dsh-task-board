@@ -4,8 +4,9 @@
  * through the registered Conversation Definition, then mount the turn-tail
  * component and drive it through confirm / cancel / replay.
  *
- * The card's only write path is the same `/plugin/task-board/tasks` request the
- * right-sidebar pane uses, so this test also asserts the exact POST it sends.
+ * The cards' write paths are the same `/plugin/task-board/tasks` requests the
+ * right-sidebar pane uses: a confirmed new task POSTs, a confirmed done card
+ * PATCHes `{ status: 'done' }`. The test asserts the exact request it sends.
  */
 import assert from 'node:assert/strict'
 import { React, byClass, mount, textOf, walk } from './react-shim.mjs'
@@ -142,15 +143,37 @@ const location = definition.buildLocationData({ state }, 'turn', null)
 assert.equal(location.kind, 'turn')
 assert.equal(location.turn, 7)
 assert.equal(location.key, 'taskBoard')
+assert.equal(state.proposals[0].kind, 'create')
 assert.equal(location.value.proposals[0].callId, 'call-a')
 assert.equal(location.value.proposals[0].title, '写周报')
 assert.equal(definition.buildLocationData({ state }, 'step', null), null)
 assert.equal(definition.buildLocationData({ state }, 'turn', location), location, 'unchanged turns keep the value')
 
+/* ── a completion proposal folds from the same kind of tool events ──────── */
+
+const doneCall = {
+  type: 'tool/call',
+  data: { turn: 8, step: 1, callId: 'call-done', name: 'task_board_propose_done', arguments: '{"taskId":"task-1","reason":"本轮已经完成"}' },
+}
+assert.deepEqual(definition.match(doneCall), { id: '8', role: 'update' })
+assert.equal(definition.match({ type: 'tool/call', data: { turn: 8, callId: 'c1', name: 'task_board_list', arguments: '{}' } }), null)
+let doneState = definition.start({}, { event: { type: 'turn/start', data: { turn: 8 } } })
+doneState = definition.update({ state: doneState }, { event: doneCall })
+const doneMeta = { kind: 'complete', taskId: 'task-1', title: '任务面板', status: 'todo', priority: 'medium', due: '', reason: '本轮已经完成' }
+doneState = definition.update({ state: doneState }, {
+  event: { type: 'tool/result', data: { turn: 8, step: 1, message: { isError: false, source: { callId: 'call-done' } }, meta: doneMeta } },
+})
+assert.equal(doneState.proposals.length, 1)
+assert.equal(doneState.proposals[0].kind, 'complete')
+assert.equal(doneState.proposals[0].taskId, 'task-1')
+assert.equal(doneState.proposals[0].status, 'todo')
+assert.equal(doneState.proposals[0].reason, '本轮已经完成')
+
 /* ── the card itself ───────────────────────────────────────────────────── */
 
 const face = tail.config.inject()
 assert.equal(typeof face.createFromCard, 'function')
+assert.equal(typeof face.completeFromCard, 'function')
 assert.equal(typeof face.openBoard, 'function')
 assert.equal(typeof face.t, 'function')
 
@@ -158,6 +181,20 @@ const requests = []
 globalThis.fetch = async (path, init) => {
   requests.push({ path, init })
   const body = JSON.parse(init.body)
+  if (init.method === 'PATCH') {
+    const id = decodeURIComponent(path.slice(path.lastIndexOf('/') + 1))
+    const updated = { ...boardTasks.find(task => task.id === id), ...body }
+    return {
+      ok: true,
+      status: 200,
+      async json() {
+        return {
+          updated,
+          tasks: boardTasks.map(task => task.id === id ? updated : task),
+        }
+      },
+    }
+  }
   return {
     ok: true,
     status: 201,
@@ -344,6 +381,92 @@ await new Promise(resolve => setTimeout(resolve, 0))
 assert.equal(requests.length, 2)
 assert.equal(Object.hasOwn(JSON.parse(requests[1].init.body), 'assignees'), false,
   'a card outside a Session must not invent an assignee')
+
+/* ── completion confirmation: the user's click is the write ─────────────── */
+
+/** Turn data carrying exactly one proposal. */
+function oneProposalTurn(proposal) {
+  return { data: { get: key => (key === 'taskBoard' ? { proposals: [proposal] } : undefined) } }
+}
+
+const doneProposal = {
+  kind: 'complete',
+  taskId: 'task-1',
+  title: '任务面板',
+  status: 'todo',
+  priority: 'medium',
+  due: '',
+  reason: '本轮已经补齐了任务上下文，并通过了全部验证',
+  callId: 'call-done-ok',
+}
+const doneStore = createBoardStore(boardTasks.map(task => ({ ...task })))
+const doneCard = mount(tail.Component, { ...baseProps, store: doneStore, turn: oneProposalTurn(doneProposal) })
+const doneText = textOf(doneCard.tree)
+assert.equal(byClass(doneCard.tree, 'tsk-card').length, 1)
+assert.equal(doneText.includes('Mark this task as done?'), true)
+assert.equal(doneText.includes('任务面板'), true)
+assert.equal(doneText.includes('本轮已经补齐了任务上下文，并通过了全部验证'), true)
+assert.equal(doneText.includes('Recommendation reason'), true)
+assert.equal(byClass(doneCard.tree, 'is-primary').length, 1, 'only the confirm action is primary')
+
+const doneBefore = requests.length
+byClass(doneCard.tree, 'is-primary')[0].props.onClick()
+await new Promise(resolve => setTimeout(resolve, 0))
+assert.equal(requests.length, doneBefore + 1, 'confirming sends exactly one PATCH')
+const doneRequest = requests[requests.length - 1]
+assert.equal(doneRequest.path, '/plugin/task-board/tasks/task-1')
+assert.equal(doneRequest.init.method, 'PATCH')
+assert.equal(doneRequest.init.headers['x-task-board'], '1')
+assert.deepEqual(JSON.parse(doneRequest.init.body), { status: 'done' })
+assert.equal(face.store.getSnapshot().tasks.find(task => task.id === 'task-1').status, 'done')
+assert.equal(textOf(doneCard.tree).includes('Marked done'), true)
+assert.equal(textOf(doneCard.tree).includes('The task status is now Done.'), true)
+assert.equal(byClass(doneCard.tree, 'is-primary').length, 0, 'a confirmed card leaves no confirm button')
+
+// Remounting the same tool call must not send the PATCH again.
+const doneReplay = mount(tail.Component, { ...baseProps, store: doneStore, turn: oneProposalTurn(doneProposal) })
+assert.equal(textOf(doneReplay.tree).includes('Marked done'), true)
+assert.equal(requests.length, doneBefore + 1)
+
+// "Not yet" leaves both the task and the shared board untouched.
+const cancelDoneStore = createBoardStore(boardTasks.map(task => ({ ...task })))
+const cancelDone = mount(tail.Component, {
+  ...baseProps,
+  store: cancelDoneStore,
+  turn: oneProposalTurn({ ...doneProposal, callId: 'call-done-cancel' }),
+})
+byClass(cancelDone.tree, 'tsk-btn').find(node => textOf(node) === 'Not yet').props.onClick()
+assert.equal(textOf(cancelDone.tree).includes('Not marked done'), true)
+assert.equal(cancelDoneStore.getSnapshot().tasks.find(task => task.id === 'task-1').status, 'todo')
+assert.equal(requests.length, doneBefore + 1)
+
+// A task the user (or another tab) already completed needs no second confirm.
+const alreadyDoneStore = createBoardStore(boardTasks.map(task => (
+  task.id === 'task-1' ? { ...task, status: 'done' } : { ...task }
+)))
+const alreadyDone = mount(tail.Component, {
+  ...baseProps,
+  store: alreadyDoneStore,
+  turn: oneProposalTurn({ ...doneProposal, callId: 'call-done-already' }),
+})
+assert.equal(textOf(alreadyDone.tree).includes('Already done'), true)
+assert.equal(byClass(alreadyDone.tree, 'is-primary').length, 0)
+
+// New-task and completion proposals share the turn tail, one card each.
+const mixed = mount(tail.Component, {
+  ...baseProps,
+  store: createBoardStore(boardTasks.map(task => ({ ...task }))),
+  turn: {
+    data: {
+      get: key => (key === 'taskBoard'
+        ? { proposals: [{ ...meta, callId: 'call-mix-create' }, { ...doneProposal, callId: 'call-mix-done' }] }
+        : undefined),
+    },
+  },
+})
+assert.equal(byClass(mixed.tree, 'tsk-card').length, 2, 'new-task and completion proposals share the tail')
+assert.equal(textOf(mixed.tree).includes('New task'), true)
+assert.equal(textOf(mixed.tree).includes('Mark this task as done?'), true)
 
 console.log('registered slots:', registrations.map(entry => entry.config.name + ':' + (entry.config.key || entry.config.id)).join(', '))
 console.log('posted:', requests[0].path, requests[0].init.method)
