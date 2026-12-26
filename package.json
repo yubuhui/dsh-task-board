@@ -1,8 +1,8 @@
 {
   "name": "dsh-task-board",
-  "version": "4.10.0",
+  "version": "4.11.0",
   "type": "module",
-  "description": "Task board you manage by hand: create, assign to Sessions, track status, priority, due date, notes and multi-level subtasks; the conversation header shows which tasks hold the open conversation; the agent sees the open tasks its conversation holds and may propose a completion card the user confirms, without a tool that writes their status; right-click a selected passage in a conversation to nest it as a subtask of a task that conversation holds; create a Session from a chosen Workspace with an initial requirement; the agent may read the board and open new-task and completion cards that only the user confirms",
+  "description": "Task board you manage by hand: create, assign to Sessions, track status, priority, due date, notes and multi-level subtasks; the conversation header shows which tasks hold the open conversation; the agent sees the open tasks its conversation holds and may propose new-task, edit-task and completion cards the user confirms, without a tool that writes the board; right-click a selected passage in a conversation to nest it as a subtask of a task that conversation holds; create a Session from a chosen Workspace with an initial requirement",
   "license": "MIT",
   "author": "yubuhui",
   "homepage": "https://github.com/yubuhui/dsh-task-board#readme",

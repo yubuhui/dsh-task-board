@@ -4,9 +4,9 @@
  * temporary `DSH_HOME` so the user's real board is never touched.
  *
  * The contract under test: the agent may read the board, open a "new task"
- * card, and offer a "confirm done" card; only the user's click (the same
- * routes the panel uses) writes a task or marks it done. There is no tool
- * that changes a task's status by itself.
+ * card, offer an "edit task" card, and offer a "confirm done" card; only the
+ * user's click (the same routes the panel uses) writes a task, edits it or
+ * marks it done. There is no tool that changes a task by itself.
  */
 import assert from 'node:assert/strict'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
@@ -98,7 +98,9 @@ const ctx = {
 
 apply(ctx)
 
-assert.deepEqual([...tools.keys()].sort(), ['task_board_list', 'task_board_propose', 'task_board_propose_done'])
+assert.deepEqual([...tools.keys()].sort(), [
+  'task_board_list', 'task_board_propose', 'task_board_propose_done', 'task_board_propose_edit',
+])
 assert.ok(inject.includes('tools'), 'the Host half must declare the tools service')
 assert.equal(routes.length, 1, 'the board route must still be registered')
 assert.ok(promptContext, 'the Host half must register a prompt context for assigned tasks')
@@ -125,15 +127,20 @@ assert.match(initialBrief, /task_board_propose_done/)
 assert.match(initialBrief, /「确认完成」卡片/)
 assert.match(initialBrief, /taskId 用清单里的 id/)
 assert.match(initialBrief, /由用户决定是否标为完成/)
+assert.match(initialBrief, /task_board_propose_edit/)
+assert.match(initialBrief, /「确认修改」卡片/)
+assert.match(initialBrief, /由用户确认后才会写入/)
+assert.match(initialBrief, /不能修改任务状态或其他字段/)
 assert.equal(promptContext.text({ agent: { session: { id: 'session-a' } } }), initialBrief)
 assert.equal(promptContext.text({ session: { id: 'session-b' } }), '', 'a Session only sees tasks assigned to itself')
 assert.equal(promptContext.text({}), '', 'an assembly without a Session contributes no tasks')
 
 const list = tools.get('task_board_list')
 const propose = tools.get('task_board_propose')
+const proposeEdit = tools.get('task_board_propose_edit')
 const proposeDone = tools.get('task_board_propose_done')
 
-for (const tool of [list, propose, proposeDone]) {
+for (const tool of [list, propose, proposeEdit, proposeDone]) {
   assert.equal(tool.parameters.type, 'object')
   assert.equal(tool.output.schema.type, 'object')
   assert.equal(typeof tool.output.render, 'function')
@@ -166,8 +173,23 @@ assert.match(proposeDone.parameters.properties.taskId.description, /任务上下
 assert.match(proposeDone.parameters.properties.reason.description, /写给用户看/)
 assert.deepEqual(proposeDone.parameters.required, ['taskId'])
 assert.match(list.description, /「确认完成」卡片/)
+assert.match(list.description, /detail=true/)
+assert.match(list.parameters.properties.detail.description, /完整备注/)
+
+assert.match(proposeEdit.description, /「确认修改」卡片/)
+assert.match(proposeEdit.description, /只提议、不写任何数据/)
+assert.match(proposeEdit.description, /用户点卡片上的「确认修改」/)
+assert.match(proposeEdit.description, /同一任务的多处修改合并到一次调用/)
+assert.match(proposeEdit.description, /detail=true/)
+assert.match(proposeEdit.description, /task_board_propose_done/)
+assert.deepEqual(proposeEdit.parameters.required, ['taskId'])
+assert.deepEqual(proposeEdit.parameters.properties.status.enum, ['todo', 'active', 'blocked'])
+assert.deepEqual(proposeEdit.parameters.properties.priority.enum, ['high', 'medium', 'low'])
+assert.match(proposeEdit.parameters.properties.reason.description, /写给用户看|用户能看懂/)
+assert.match(proposeEdit.parameters.properties.parentId.description, /空字符串表示移到顶层/)
 
 assert.ok(!tools.has('task_board_update'), 'the agent must not be able to change a task')
+assert.ok(!tools.has('task_board_edit'), 'editing is a card the user confirms, not a tool side effect')
 assert.ok(!tools.has('task_board_create'), 'creating is a card the user confirms, not a tool side effect')
 
 /**
@@ -433,6 +455,139 @@ assert.equal(confirmedDone.status, 200)
 assert.equal(confirmedDone.body.updated.status, 'done')
 assert.ok(!briefOf('session-a').includes('已经完成但还待确认的任务'), 'a confirmed task leaves the brief')
 await assert.rejects(() => proposeDone.execute({ taskId: doneCandidate.id }), /已经是已完成状态/)
+
+// --- Editing is a proposal too: the confirmed card is the only PATCH ---------
+/** Check one edit proposal against its declared output shape. */
+function assertEditOutput(value) {
+  const { schema } = proposeEdit.output
+  assert.deepEqual(Object.keys(value).sort(), [...schema.required].sort())
+  assert.equal(schema.additionalProperties, false)
+  for (const key of ['taskId', 'title', 'reason', 'text']) {
+    assert.equal(typeof value[key], 'string', `taskId/title/reason/text must be strings (${key})`)
+  }
+  for (const group of ['base', 'changes']) {
+    assert.equal(typeof value[group], 'object')
+    assert.equal(value[group] !== null, true)
+    for (const [key, field] of Object.entries(value[group])) {
+      assert.equal(schema.properties[group].properties[key].type, 'string')
+      assert.equal(typeof field, 'string', `edit.${group}.${key} must be a string`)
+    }
+  }
+}
+
+const longTitle = '需要核对的超长标题-' + '标题'.repeat(28)
+const longNote = '现在：超长备注开头；' + '细节'.repeat(80) + '。改完后的结果：保留完整内容。'
+const editCandidate = await addTask({
+  title: longTitle,
+  status: 'todo',
+  priority: 'medium',
+  due: '2026-12-31',
+  note: longNote,
+  assignees: ['session-a'],
+})
+const editChild = await addTask({ title: '待移动的子任务', parentId: editCandidate.id })
+
+const compact = await list.execute({ query: '超长备注' })
+assert.match(compact.text, /…/, 'default list keeps the summary short')
+assert.equal(compact.text.includes('保留完整内容'), false)
+assert.equal(compact.text.includes('父任务='), false)
+const detailed = await list.execute({ query: '超长备注', detail: true })
+assert.ok(detailed.text.includes(longTitle), 'detail=true shows the full title')
+assert.ok(detailed.text.includes('保留完整内容'), 'detail=true shows the whole note')
+assert.ok(detailed.text.includes('父任务=顶层'), 'detail=true exposes the parent id for moving')
+assert.ok((await list.execute({ query: '待移动的子任务', detail: true })).text.includes(`父任务=${editCandidate.id}`))
+
+const boardBeforeEdit = readFileSync(storePath, 'utf8')
+const editProposal = await proposeEdit.execute({
+  taskId: editCandidate.id,
+  title: '修改后的标题',
+  status: 'active',
+  priority: 'high',
+  due: '2026-12-30',
+  note: '更新后的备注',
+  reason: '进展有变化',
+})
+assertEditOutput(editProposal)
+assert.equal(editProposal.taskId, editCandidate.id)
+assert.equal(editProposal.title, longTitle)
+assert.deepEqual(editProposal.base, {
+  title: longTitle,
+  status: 'todo',
+  priority: 'medium',
+  due: '2026-12-31',
+  note: longNote,
+  parentId: '',
+  parentTitle: '',
+})
+assert.deepEqual(editProposal.changes, {
+  title: '修改后的标题',
+  status: 'active',
+  priority: 'high',
+  due: '2026-12-30',
+  note: '更新后的备注',
+})
+assert.equal(editProposal.reason, '进展有变化')
+assert.match(editProposal.text, /「确认修改」卡片/)
+assert.match(editProposal.text, /将修改：/)
+assert.match(editProposal.text, /是否保存由你在卡片上点「确认修改」决定/)
+
+const editMeta = proposeEdit.output.presentationMeta({}, editProposal)
+assert.equal(editMeta.kind, 'edit')
+assert.equal(editMeta.taskId, editCandidate.id)
+assert.equal(editMeta.title, longTitle)
+assert.equal(editMeta.priority, 'medium')
+assert.equal(editMeta.due, '2026-12-31')
+assert.deepEqual(editMeta.base, editProposal.base)
+assert.deepEqual(editMeta.changes, editProposal.changes)
+assert.equal(editMeta.reason, '进展有变化')
+
+const partialEdit = await proposeEdit.execute({ taskId: editCandidate.id, status: 'blocked' })
+assertEditOutput(partialEdit)
+assert.deepEqual(partialEdit.changes, { status: 'blocked' })
+assert.equal(partialEdit.base.status, 'todo')
+
+const clearingEdit = await proposeEdit.execute({ taskId: editCandidate.id, due: '', note: '' })
+assert.deepEqual(clearingEdit.changes, { due: '', note: '' })
+
+const movingEdit = await proposeEdit.execute({ taskId: editCandidate.id, parentId: parent.id })
+assert.deepEqual(movingEdit.changes, { parentId: parent.id, parentTitle: '瀛络小程序' })
+
+const topEdit = await proposeEdit.execute({ taskId: editChild.id, parentId: '' })
+assert.equal(topEdit.base.parentId, editCandidate.id)
+assert.equal(topEdit.base.parentTitle, longTitle)
+assert.deepEqual(topEdit.changes, { parentId: '', parentTitle: '' })
+assert.match(topEdit.text, /父任务 /)
+
+await assert.rejects(() => proposeEdit.execute({}), /taskId 必填/)
+await assert.rejects(() => proposeEdit.execute({ taskId: 'missing-task', title: 'x' }), /任务不存在/)
+await assert.rejects(() => proposeEdit.execute({ taskId: editCandidate.id }), /至少提供/)
+await assert.rejects(() => proposeEdit.execute({ taskId: editCandidate.id, status: 'todo' }), /没有需要确认的修改/)
+await assert.rejects(() => proposeEdit.execute({ taskId: editCandidate.id, title: '   ' }), /标题不能为空/)
+await assert.rejects(() => proposeEdit.execute({ taskId: editCandidate.id, status: 'invalid' }), /status 只能/)
+await assert.rejects(() => proposeEdit.execute({ taskId: editCandidate.id, status: 'done' }), /task_board_propose_done/)
+await assert.rejects(() => proposeEdit.execute({ taskId: editCandidate.id, priority: 'urgent' }), /priority 只能/)
+await assert.rejects(() => proposeEdit.execute({ taskId: editCandidate.id, due: '2026/12/30' }), /YYYY-MM-DD/)
+await assert.rejects(() => proposeEdit.execute({ taskId: editCandidate.id, parentId: editCandidate.id }), /自己的父任务/)
+await assert.rejects(() => proposeEdit.execute({ taskId: editCandidate.id, parentId: 'missing-parent' }), /父任务不存在/)
+await assert.rejects(() => proposeEdit.execute({ taskId: editCandidate.id, parentId: editChild.id }), /自己的子树/)
+assert.equal(readFileSync(storePath, 'utf8'), boardBeforeEdit, 'proposing an edit must not write the board')
+
+// The card's confirm button PATCHes only the fields the user confirmed; fields
+// outside the approved edit stay as they were.
+const confirmedEdit = await api('PATCH', `/plugin/task-board/tasks/${editCandidate.id}`, {
+  title: '修改后的标题',
+  priority: 'high',
+})
+assert.equal(confirmedEdit.status, 200)
+assert.equal(confirmedEdit.body.updated.title, '修改后的标题')
+assert.equal(confirmedEdit.body.updated.priority, 'high')
+assert.equal(confirmedEdit.body.updated.status, 'todo')
+assert.equal(confirmedEdit.body.updated.due, '2026-12-31')
+assert.equal(confirmedEdit.body.updated.note, longNote)
+const followUpEdit = await proposeEdit.execute({ taskId: editCandidate.id, title: '再改一次' })
+assert.equal(followUpEdit.base.title, '修改后的标题')
+assert.equal(followUpEdit.base.priority, 'high')
+assert.equal(followUpEdit.base.due, '2026-12-31')
 
 console.log('tools:', [...tools.keys()].join(', '))
 console.log('--- list text ---')

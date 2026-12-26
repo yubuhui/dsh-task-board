@@ -20,6 +20,8 @@ const GUARD_HEADER = 'x-task-board'
 const BODY_LIMIT = 256 * 1024
 /** Statuses a task may hold, in lifecycle order. */
 const STATUSES = ['todo', 'active', 'blocked', 'done']
+/** Statuses an edit proposal may set; completion stays on the done card. */
+const EDIT_STATUSES = ['todo', 'active', 'blocked']
 /** Priorities a task may hold, highest first. */
 const PRIORITIES = ['high', 'medium', 'low']
 /** Longest accepted values, so one field cannot fill the file. */
@@ -287,7 +289,7 @@ function taskContextText(tasks, sessionId) {
   return [
     '【任务面板】当前对话负责、且尚未完成的任务如下（右侧「任务」面板由用户维护，任务变化后这份清单会自动刷新）：',
     ...lines,
-    '收尾提醒：只有当本轮对话确实推进并完成了其中某条任务时，才用 task_board_propose_done 在最终答复末尾递一张「确认完成」卡片（taskId 用清单里的 id，reason 用一句用户能看懂的话说明本轮完成了什么），由用户决定是否标为完成；不确定或本轮没有对应的任务工作，就不要提。你不能修改任务状态，也不要声称已经完成或已勾选。',
+    '收尾提醒：只有当本轮对话确实推进并完成了其中某条任务时，才用 task_board_propose_done 在最终答复末尾递一张「确认完成」卡片（taskId 用清单里的 id，reason 用一句用户能看懂的话说明本轮完成了什么），由用户决定是否标为完成；不确定或本轮没有对应的任务工作，就不要提。若本对话负责的任务需要调整标题、状态、优先级、截止日期、进展备注或父任务，用 task_board_propose_edit 递一张「确认修改」卡片，由用户确认后才会写入；助手只能提议，不能修改任务状态或其他字段，也不要声称已经完成、已勾选或已改好。',
   ].join('\n')
 }
 
@@ -338,9 +340,10 @@ function inlineText(text, limit) {
  * @param tasks - tasks to show, already filtered.
  * @param all - every task, for the counts.
  * @param limit - most rows to render.
+ * @param detail - show complete titles, notes and parent ids for editing.
  * @returns the text plus how many rows were shown and omitted.
  */
-function boardText(tasks, all, limit) {
+function boardText(tasks, all, limit, detail = false) {
   const open = all.filter(task => task.status !== 'done').length
   const header = `任务面板：共 ${all.length} 条，未完成 ${open} 条，已完成 ${all.length - open} 条`
   const rows = flattenTasks(tasks)
@@ -348,9 +351,10 @@ function boardText(tasks, all, limit) {
   const kept = rows.slice(0, limit)
   const lines = kept.map(({ task, depth }) => {
     const details = [STATUS_LABELS[task.status] ?? task.status, PRIORITY_LABELS[task.priority] ?? task.priority]
-    let line = `${'  '.repeat(depth)}- ${inlineText(task.title, 80)} · ${details[0]}/${details[1]}`
+    let line = `${'  '.repeat(depth)}- ${inlineText(task.title, detail ? LIMITS.title : 80)} · ${details[0]}/${details[1]}`
     if (task.due !== null) line += ` · 截止 ${task.due}`
-    if (task.note !== '') line += ` · 备注 ${inlineText(task.note, 60)}`
+    if (task.note !== '') line += ` · 备注 ${inlineText(task.note, detail ? LIMITS.note : 60)}`
+    if (detail) line += ` · 父任务=${task.parentId ?? '顶层'}`
     return `${line} · id=${task.id}`
   })
   const omitted = rows.length - kept.length
@@ -606,6 +610,7 @@ export function apply(ctx) {
     name: 'task_board_list',
     description:
       '读取任务面板（右侧栏「任务」页签）里的待办：默认只列未完成，可按标题或备注搜索，返回 id、标题、状态、优先级、截止日期和备注摘要。'
+      + '准备修改已有任务时传 detail=true，返回完整标题、完整备注与父任务 id，便于核对当前值。'
       + '只读，不会修改任何任务；完成状态只能由用户确认：在任务面板勾选，或点助手递来的「确认完成」卡片。',
     parameters: {
       type: 'object',
@@ -618,6 +623,7 @@ export function apply(ctx) {
         },
         query: { type: 'string', description: '按标题或备注搜索；省略表示不筛选' },
         limit: { type: 'integer', minimum: 1, maximum: 200, description: '最多返回多少条，默认 50' },
+        detail: { type: 'boolean', description: '设为 true 时返回完整标题、完整备注和父任务 id；修改已有任务前用它核对当前值' },
       },
     },
     output: {
@@ -640,6 +646,7 @@ export function apply(ctx) {
       const filter = args.filter === 'all' || args.filter === 'done' ? args.filter : 'open'
       const query = typeof args.query === 'string' ? args.query.trim().toLowerCase() : ''
       const limit = Number.isInteger(args.limit) ? Math.min(Math.max(args.limit, 1), 200) : 50
+      const detail = args.detail === true
       const live = await readState()
       const matched = live.tasks.filter(task => {
         if (filter === 'open' && task.status === 'done') return false
@@ -659,7 +666,7 @@ export function apply(ctx) {
         }
       }
       const selected = live.tasks.filter(task => keep.has(task.id))
-      const view = boardText(selected, live.tasks, limit)
+      const view = boardText(selected, live.tasks, limit, detail)
       return {
         total: live.tasks.length,
         open: live.tasks.filter(task => task.status !== 'done').length,
@@ -756,6 +763,221 @@ export function apply(ctx) {
   }
 
   /**
+   * Offer changes to one existing task as an in-chat card. Nothing is written
+   * here: the user's confirmation on the card is the only thing that PATCHes
+   * the task, through the same route the panel uses.
+   */
+  const proposeEditTool = {
+    name: 'task_board_propose_edit',
+    description:
+      '在对话末尾打开一张「确认修改」卡片，提出对一条已有任务的修改（标题、状态、优先级、截止日期、进展备注、父任务）。'
+      + '先读任务再传 taskId 和要改的字段；未传的字段不改，卡片里只能修改本次提议涉及的字段。'
+      + '替换备注或移动父任务前，用 task_board_list 的 detail=true 核对完整备注和父任务 id。'
+      + '本工具只提议、不写任何数据：用户点卡片上的「确认修改」后，才会经和任务面板同一条路由写入；用户确认前不要声称已经改好。'
+      + '用户明确要求修改已有任务，或对话中发现任务信息需要同步（例如进展备注、截止日期、优先级已变化）时用它。'
+      + '同一任务的多处修改合并到一次调用里，由用户一次确认；一次调用只提一条任务。'
+      + '标为完成用 task_board_propose_done，不要用本工具替代。',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['taskId'],
+      properties: {
+        taskId: { type: 'string', description: '要修改的任务 id：来自任务上下文每行末尾的 id，或 task_board_list 的返回' },
+        title: { type: 'string', description: '新的标题；省略表示不改标题' },
+        status: {
+          type: 'string',
+          enum: [...EDIT_STATUSES],
+          description: '新的状态；省略表示不改状态。标为完成请用 task_board_propose_done，不要用本工具',
+        },
+        priority: {
+          type: 'string',
+          enum: [...PRIORITIES],
+          description: '新的优先级；省略表示不改优先级',
+        },
+        due: {
+          type: 'string',
+          description: '新的截止日期，格式 YYYY-MM-DD；传空字符串表示清除截止日期；省略表示不改',
+        },
+        note: {
+          type: 'string',
+          description: '新的完整进展备注（会替换原备注）；传空字符串表示清空备注；省略表示不改',
+        },
+        parentId: {
+          type: 'string',
+          description: '新的父任务 id（来自 task_board_list）；传空字符串表示移到顶层；省略表示不改父任务',
+        },
+        reason: {
+          type: 'string',
+          description: '可选：用一句用户能看懂的话说明为什么建议这样改，不写内部字段名、文件名或根因',
+        },
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['taskId', 'title', 'base', 'changes', 'reason', 'text'],
+        properties: {
+          taskId: { type: 'string' },
+          title: { type: 'string' },
+          base: {
+            type: 'object',
+            additionalProperties: false,
+            required: ['title', 'status', 'priority', 'due', 'note', 'parentId', 'parentTitle'],
+            properties: {
+              title: { type: 'string' },
+              status: { type: 'string' },
+              priority: { type: 'string' },
+              due: { type: 'string' },
+              note: { type: 'string' },
+              parentId: { type: 'string' },
+              parentTitle: { type: 'string' },
+            },
+          },
+          changes: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              title: { type: 'string' },
+              status: { type: 'string' },
+              priority: { type: 'string' },
+              due: { type: 'string' },
+              note: { type: 'string' },
+              parentId: { type: 'string' },
+              parentTitle: { type: 'string' },
+            },
+          },
+          reason: { type: 'string' },
+          text: { type: 'string' },
+        },
+      },
+      render: (_args, value) => [{ type: 'text', text: value?.text ?? '' }],
+      presentationMeta: (_args, value) => ({
+        kind: 'edit',
+        taskId: value.taskId,
+        title: value.title,
+        priority: value.base.priority,
+        due: value.base.due,
+        base: value.base,
+        changes: value.changes,
+        reason: value.reason,
+      }),
+    },
+    async execute(args = {}) {
+      const taskId = typeof args.taskId === 'string' ? args.taskId.trim() : ''
+      if (taskId.length === 0) throw new Error('taskId 必填：用任务上下文每行末尾的 id，或先调 task_board_list')
+      const live = await readState()
+      const task = live.tasks.find(item => item.id === taskId)
+      if (task === undefined) throw new Error('任务不存在；先用 task_board_list 核对 id')
+
+      /** @type {Record<string, string>} */
+      const changes = {}
+      let requested = false
+
+      if (Object.hasOwn(args, 'title')) {
+        requested = true
+        if (typeof args.title !== 'string') throw new Error('title 必须是文本；不想改标题就省略 title')
+        const title = args.title.trim().slice(0, LIMITS.title)
+        if (title.length === 0) throw new Error('标题不能为空；不想改标题就省略 title')
+        if (title !== task.title) changes.title = title
+      }
+      if (Object.hasOwn(args, 'status')) {
+        requested = true
+        if (!EDIT_STATUSES.includes(args.status)) {
+          throw new Error('status 只能是 todo、active、blocked；标为完成请用 task_board_propose_done')
+        }
+        if (args.status !== task.status) changes.status = args.status
+      }
+      if (Object.hasOwn(args, 'priority')) {
+        requested = true
+        if (!PRIORITIES.includes(args.priority)) throw new Error('priority 只能是 high、medium、low')
+        if (args.priority !== task.priority) changes.priority = args.priority
+      }
+      if (Object.hasOwn(args, 'due')) {
+        requested = true
+        let next = null
+        if (args.due !== null) {
+          if (typeof args.due !== 'string') throw new Error('截止日期要写成 YYYY-MM-DD；清除请传空字符串')
+          const text = args.due.trim()
+          if (text.length > 0) {
+            if (!/^\d{4}-\d{2}-\d{2}$/.test(text)) throw new Error('截止日期要写成 YYYY-MM-DD；清除请传空字符串')
+            next = text
+          }
+        }
+        if (next !== task.due) changes.due = next ?? ''
+      }
+      if (Object.hasOwn(args, 'note')) {
+        requested = true
+        if (typeof args.note !== 'string') throw new Error('note 必须是文本；清空备注请传空字符串')
+        const note = args.note.slice(0, LIMITS.note)
+        if (note !== task.note) changes.note = note
+      }
+      if (Object.hasOwn(args, 'parentId')) {
+        requested = true
+        let nextParentId = null
+        if (args.parentId !== null) {
+          if (typeof args.parentId !== 'string') throw new Error('parentId 传任务 id；移到顶层请传空字符串')
+          const text = args.parentId.trim()
+          nextParentId = text.length > 0 ? text : null
+        }
+        if (nextParentId !== task.parentId) {
+          if (nextParentId !== null) {
+            if (nextParentId === task.id) throw new Error('任务不能成为自己的父任务')
+            if (!live.tasks.some(item => item.id === nextParentId)) throw new Error('父任务不存在；先用 task_board_list 确认 id')
+            if (subtreeOf(live.tasks, task.id).has(nextParentId)) throw new Error('不能把任务移进自己的子树')
+          }
+          changes.parentId = nextParentId ?? ''
+          changes.parentTitle = nextParentId === null ? '' : parentTitleOf(live, nextParentId)
+        }
+      }
+
+      const fieldKeys = Object.keys(changes).filter(key => key !== 'parentTitle')
+      if (fieldKeys.length === 0) {
+        if (requested) throw new Error('这些字段和当前任务相同，没有需要确认的修改')
+        throw new Error('至少提供一个要修改的字段：title、status、priority、due、note、parentId')
+      }
+
+      const reason = optionalText(args.reason, 300) ?? ''
+      const parts = []
+      if (Object.hasOwn(changes, 'title')) {
+        parts.push(`标题「${inlineText(task.title, 40)}」→「${inlineText(changes.title, 40)}」`)
+      }
+      if (Object.hasOwn(changes, 'status')) {
+        parts.push(`状态 ${STATUS_LABELS[task.status] ?? task.status} → ${STATUS_LABELS[changes.status] ?? changes.status}`)
+      }
+      if (Object.hasOwn(changes, 'priority')) {
+        parts.push(`优先级 ${PRIORITY_LABELS[task.priority] ?? task.priority} → ${PRIORITY_LABELS[changes.priority] ?? changes.priority}`)
+      }
+      if (Object.hasOwn(changes, 'due')) {
+        parts.push(`截止 ${task.due ?? '未设置'} → ${changes.due === '' ? '未设置' : changes.due}`)
+      }
+      if (Object.hasOwn(changes, 'note')) parts.push('备注已更新')
+      if (Object.hasOwn(changes, 'parentId')) {
+        const from = task.parentId === null ? '顶层' : (parentTitleOf(live, task.parentId) || task.parentId)
+        const to = changes.parentId === '' ? '顶层' : (changes.parentTitle || changes.parentId)
+        parts.push(`父任务 ${from} → ${to}`)
+      }
+      const base = {
+        title: task.title,
+        status: task.status,
+        priority: task.priority,
+        due: task.due ?? '',
+        note: task.note,
+        parentId: task.parentId ?? '',
+        parentTitle: parentTitleOf(live, task.parentId ?? ''),
+      }
+      return {
+        taskId: task.id,
+        title: task.title,
+        base,
+        changes,
+        reason,
+        text: `已生成「确认修改」卡片：${inlineText(task.title, 60)}。将修改：${parts.join('；')}。是否保存由你在卡片上点「确认修改」决定。`,
+      }
+    },
+  }
+
+  /**
    * Offer to mark one existing task done. Nothing is written here: the user's
    * click on the card's confirm button is what changes the task's status.
    */
@@ -825,6 +1047,7 @@ export function apply(ctx) {
 
   ctx.tools.register(listTasksTool)
   ctx.tools.register(proposeTaskTool)
+  ctx.tools.register(proposeEditTool)
   ctx.tools.register(proposeDoneTool)
 
   // Let the model see the tasks this conversation holds without calling a tool.

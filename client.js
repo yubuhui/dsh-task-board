@@ -72,7 +72,7 @@ window.__ModuleLoader__.load({
      * loaded, so after an update the footer is how either side can tell whether
      * the page is running the new half or a stale one.
      */
-    const VERSION = '4.10.0'
+    const VERSION = '4.11.0'
 
     const DICT = {
       zh: {
@@ -194,6 +194,21 @@ window.__ModuleLoader__.load({
         cardOpenBoard: '打开任务面板',
         cardCanceled: '已取消，没有创建任何待办。',
         cardTitleRequired: '先填标题再创建',
+        cardOld: '原值：',
+        editCardTitle: '确认修改这条待办？',
+        editCardHint: '助手建议这样修改；你点「确认修改」后才会写入右侧任务面板',
+        editCardReason: '修改原因',
+        editCardEmpty: '（空）',
+        editCardNone: '未设置',
+        editCardUnchanged: '还没有需要保存的修改',
+        editCardConfirm: '确认修改',
+        editCardConfirming: '修改中…',
+        editCardConfirmed: '已修改',
+        editCardConfirmedHint: '修改已写入右侧任务面板。',
+        editCardCanceled: '已取消修改',
+        editCardCanceledHint: '任务没有变化。',
+        editCardTitleRequired: '标题不能为空',
+        editCardNoChanges: '这些字段已恢复为原值，没有需要保存的修改。',
         doneCardTitle: '确认完成这项待办？',
         doneCardHint: '助手建议把这条任务标为完成；你点「标为完成」后才会改状态',
         doneCardReason: '推荐理由',
@@ -346,6 +361,21 @@ window.__ModuleLoader__.load({
         cardOpenBoard: 'Open the board',
         cardCanceled: 'Canceled — nothing was created.',
         cardTitleRequired: 'Add a title first',
+        cardOld: 'was: ',
+        editCardTitle: 'Confirm these task changes?',
+        editCardHint: 'The agent suggests these changes; nothing changes until you press “Confirm changes”.',
+        editCardReason: 'Reason for change',
+        editCardEmpty: '(empty)',
+        editCardNone: 'Not set',
+        editCardUnchanged: 'No changes left to save',
+        editCardConfirm: 'Confirm changes',
+        editCardConfirming: 'Saving…',
+        editCardConfirmed: 'Changes saved',
+        editCardConfirmedHint: 'The changes are now in the task board.',
+        editCardCanceled: 'Changes canceled',
+        editCardCanceledHint: 'The task is unchanged.',
+        editCardTitleRequired: 'Add a title first',
+        editCardNoChanges: 'Every field is back to its original value; nothing to save.',
         doneCardTitle: 'Mark this task as done?',
         doneCardHint: 'The agent suggests this is finished. Nothing changes until you press “Mark done”.',
         doneCardReason: 'Recommendation reason',
@@ -551,6 +581,131 @@ window.__ModuleLoader__.load({
     }
 
     /**
+     * Read the before snapshot an edit proposal carries.
+     * @param source - persisted base object.
+     * @param fallback - top-level common values used when base is missing.
+     * @returns normalized baseline fields.
+     */
+    function editBaseOf(source, fallback) {
+      const base = source !== null && typeof source === 'object' ? source : {}
+      const common = fallback !== null && typeof fallback === 'object' ? fallback : {}
+      const priority = PRIORITIES.includes(base.priority)
+        ? base.priority
+        : (PRIORITIES.includes(common.priority) ? common.priority : 'medium')
+      return {
+        title: typeof base.title === 'string' ? base.title : (typeof common.title === 'string' ? common.title : ''),
+        status: STATUSES.includes(base.status) ? base.status : 'todo',
+        priority,
+        due: typeof base.due === 'string' ? base.due : (typeof common.due === 'string' ? common.due : ''),
+        note: typeof base.note === 'string' ? base.note : '',
+        parentId: typeof base.parentId === 'string' ? base.parentId : '',
+        parentTitle: typeof base.parentTitle === 'string' ? base.parentTitle : '',
+      }
+    }
+
+    /**
+     * Read the changed fields an edit proposal carries.
+     * @param source - persisted changes object.
+     * @returns only fields that are valid to change.
+     */
+    function editChangesOf(source) {
+      const raw = source !== null && typeof source === 'object' ? source : {}
+      const changes = {}
+      if (typeof raw.title === 'string') changes.title = raw.title
+      if (STATUSES.includes(raw.status)) changes.status = raw.status
+      if (PRIORITIES.includes(raw.priority)) changes.priority = raw.priority
+      if (typeof raw.due === 'string') changes.due = raw.due
+      if (typeof raw.note === 'string') changes.note = raw.note
+      if (typeof raw.parentId === 'string') {
+        changes.parentId = raw.parentId
+        changes.parentTitle = typeof raw.parentTitle === 'string' ? raw.parentTitle : ''
+      }
+      return changes
+    }
+
+    /**
+     * Turn one edit proposal into the baseline and editable draft.
+     * @param meta - persisted edit proposal metadata.
+     * @returns base snapshot, changed field names and draft values.
+     */
+    function editDraftOf(meta) {
+      const source = meta !== null && typeof meta === 'object' ? meta : {}
+      const base = editBaseOf(source.base, source)
+      const changes = editChangesOf(source.changes)
+      return {
+        base,
+        changes,
+        draft: {
+          title: Object.hasOwn(changes, 'title') ? changes.title : base.title,
+          status: Object.hasOwn(changes, 'status') ? changes.status : base.status,
+          priority: Object.hasOwn(changes, 'priority') ? changes.priority : base.priority,
+          due: Object.hasOwn(changes, 'due') ? changes.due : base.due,
+          note: Object.hasOwn(changes, 'note') ? changes.note : base.note,
+          parentId: Object.hasOwn(changes, 'parentId') ? changes.parentId : base.parentId,
+          parentTitle: Object.hasOwn(changes, 'parentId') ? changes.parentTitle : base.parentTitle,
+        },
+      }
+    }
+
+    /**
+     * Build the PATCH payload for the edited draft. Only fields the proposal
+     * selected and the draft actually changed from its baseline are sent, so
+     * confirming cannot overwrite unrelated fields changed in the panel.
+     * @param base - baseline snapshot.
+     * @param draft - current draft values.
+     * @param changes - changed field names selected by the proposal.
+     * @returns the PATCH fields.
+     */
+    function editPatchOf(base, draft, changes) {
+      const patch = {}
+      if (Object.hasOwn(changes, 'title')) {
+        const title = draft.title.trim()
+        if (title !== base.title) patch.title = title
+      }
+      if (Object.hasOwn(changes, 'status') && draft.status !== base.status) patch.status = draft.status
+      if (Object.hasOwn(changes, 'priority') && draft.priority !== base.priority) patch.priority = draft.priority
+      if (Object.hasOwn(changes, 'due')) {
+        const due = draft.due.trim()
+        if (due !== base.due) patch.due = due === '' ? null : due
+      }
+      if (Object.hasOwn(changes, 'note') && draft.note !== base.note) patch.note = draft.note
+      if (Object.hasOwn(changes, 'parentId')) {
+        const next = draft.parentId.length > 0 ? draft.parentId : null
+        const before = base.parentId.length > 0 ? base.parentId : null
+        if (next !== before) patch.parentId = next
+      }
+      return patch
+    }
+
+    /**
+     * Label one field on an edit confirmation card.
+     * @param t - dictionary lookup.
+     * @param field - task field name.
+     * @returns the localized label.
+     */
+    function editFieldLabel(t, field) {
+      if (field === 'title') return t('cardFieldTitle')
+      if (field === 'parentId') return t('cardParent')
+      return t(field)
+    }
+
+    /**
+     * Show the baseline value of one field beside its proposed replacement.
+     * @param t - dictionary lookup.
+     * @param field - task field name.
+     * @param base - baseline snapshot.
+     * @returns human-readable original value.
+     */
+    function editOldText(t, field, base) {
+      if (field === 'status') return t('status' + base.status.charAt(0).toUpperCase() + base.status.slice(1))
+      if (field === 'priority') return t('priority' + base.priority.charAt(0).toUpperCase() + base.priority.slice(1))
+      if (field === 'due') return base.due === '' ? t('editCardNone') : base.due
+      if (field === 'note') return base.note === '' ? t('editCardEmpty') : base.note
+      if (field === 'parentId') return parentValueLabel(base.parentId, base.parentTitle, [], t)
+      return base.title
+    }
+
+    /**
      * Resolve the title of the Session a card belongs to.
      * @param readSessions - Session reader from the injected face.
      * @param sessionId - Session the card was offered from.
@@ -567,21 +722,24 @@ window.__ModuleLoader__.load({
     }
 
     /**
-     * Label the parent a card currently points at.
-     * @param draft - card draft.
+     * Label a parent id, preferring a known title when there is one.
+     * @param parentId - parent task id, or an empty string for the top level.
+     * @param parentTitle - parent title captured with the proposal.
      * @param parents - picker rows.
      * @param t - translator.
      * @returns the visible label.
      */
-    function parentLabel(draft, parents, t) {
-      if (draft.parentId.length === 0) return t('cardParentTop')
-      if (draft.parentTitle.length > 0) return draft.parentTitle
-      const row = parents.find(candidate => candidate.id === draft.parentId)
-      return row === undefined ? draft.parentId : row.title
+    function parentValueLabel(parentId, parentTitle, parents, t) {
+      if (parentId.length === 0) return t('cardParentTop')
+      if (parentTitle.length > 0) return parentTitle
+      const row = parents.find(candidate => candidate.id === parentId)
+      return row === undefined ? parentId : row.title
     }
 
     /** Wire name of the Host tool that offers a new-task card. */
     const PROPOSE_TOOL = 'task_board_propose'
+    /** Wire name of the Host tool that offers an edit-confirmation card. */
+    const PROPOSE_EDIT_TOOL = 'task_board_propose_edit'
     /** Wire name of the Host tool that offers a completion-confirmation card. */
     const PROPOSE_DONE_TOOL = 'task_board_propose_done'
     /** Turn-data key this plugin publishes for the end-of-turn card. */
@@ -597,7 +755,8 @@ window.__ModuleLoader__.load({
       match(event) {
         if (event.type === 'turn/start') return { id: String(event.data.turn), role: 'start' }
         if (event.type === 'tool/call'
-          && (event.data.name === PROPOSE_TOOL || event.data.name === PROPOSE_DONE_TOOL)) {
+          && (event.data.name === PROPOSE_TOOL || event.data.name === PROPOSE_EDIT_TOOL
+            || event.data.name === PROPOSE_DONE_TOOL)) {
           return { id: String(event.data.turn), role: 'update' }
         }
         if (event.type === 'tool/result') return { id: String(event.data.turn), role: 'update' }
@@ -633,12 +792,20 @@ window.__ModuleLoader__.load({
               status: typeof meta.status === 'string' ? meta.status : 'todo',
               reason: typeof meta.reason === 'string' ? meta.reason : '',
             })
-          : Object.assign(common, {
-              kind: 'create',
-              note: typeof meta.note === 'string' ? meta.note : '',
-              parentId: typeof meta.parentId === 'string' ? meta.parentId : '',
-              parentTitle: typeof meta.parentTitle === 'string' ? meta.parentTitle : '',
-            })
+          : meta.kind === 'edit'
+            ? Object.assign(common, {
+                kind: 'edit',
+                taskId: typeof meta.taskId === 'string' ? meta.taskId : '',
+                base: editBaseOf(meta.base, common),
+                changes: editChangesOf(meta.changes),
+                reason: typeof meta.reason === 'string' ? meta.reason : '',
+              })
+            : Object.assign(common, {
+                kind: 'create',
+                note: typeof meta.note === 'string' ? meta.note : '',
+                parentId: typeof meta.parentId === 'string' ? meta.parentId : '',
+                parentTitle: typeof meta.parentTitle === 'string' ? meta.parentTitle : '',
+              })
         const known = state.proposals.findIndex(item => item.callId === callId)
         const proposals = state.proposals.slice()
         if (known >= 0) proposals[known] = proposal
@@ -905,6 +1072,7 @@ window.__ModuleLoader__.load({
       '.tsk-card-row{display:flex;gap:8px;flex-wrap:wrap;}',
       '.tsk-card-field{display:flex;flex-direction:column;gap:3px;flex:1;min-width:120px;}',
       '.tsk-card-label{font-size:10.5px;color:var(--dsw-alias-label-secondary);}',
+      '.tsk-card-old{font-size:11px;line-height:16px;color:var(--dsw-alias-label-secondary);white-space:pre-wrap;word-break:break-word;max-height:64px;overflow:auto;}',
       '.tsk-card-input,.tsk-card-select,.tsk-card-date{height:28px;padding:0 8px;border:1px solid var(--dsw-alias-border-l1);border-radius:6px;background:var(--dsw-alias-bg-overlay);color:var(--dsw-alias-label-primary);font:inherit;font-size:12px;}',
       '.tsk-card-textarea{min-height:52px;padding:6px 8px;border:1px solid var(--dsw-alias-border-l1);border-radius:6px;background:var(--dsw-alias-bg-overlay);color:var(--dsw-alias-label-primary);font:inherit;font-size:12px;resize:vertical;}',
       '.tsk-card-input:focus-visible,.tsk-card-select:focus-visible,.tsk-card-date:focus-visible,.tsk-card-textarea:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:-1px;}',
@@ -1379,6 +1547,24 @@ window.__ModuleLoader__.load({
             error: null,
           })
           return payload.created
+        }
+
+        /**
+         * Apply a user-confirmed edit from a conversation card and refresh the
+         * shared board. The PATCH is the same write the task panel sends when
+         * the user saves the detail dialog.
+         * @param taskId - task the card points at.
+         * @param patch - only the fields the user confirmed.
+         * @returns the updated task.
+         */
+        async function editFromCard(taskId, patch) {
+          const payload = await call(ENDPOINT + '/' + encodeURIComponent(taskId), 'PATCH', patch)
+          store.set({
+            tasks: Array.isArray(payload.tasks) ? payload.tasks : store.getSnapshot().tasks,
+            loadedAt: Date.now(),
+            error: null,
+          })
+          return payload.updated ?? store.getSnapshot().tasks.find(task => task.id === taskId)
         }
 
         /**
@@ -1936,6 +2122,7 @@ window.__ModuleLoader__.load({
           load,
           create,
           createFromCard,
+          editFromCard,
           completeFromCard,
           createSelectionSubtask,
           update,
@@ -2442,6 +2629,63 @@ window.__ModuleLoader__.load({
         }
 
         /**
+         * Searchable parent selector shared by the new-task and edit cards.
+         * @param props - translator, candidate rows, current choice and pick callback.
+         * @returns trigger button plus picker when open.
+         */
+        function ParentPicker(props) {
+          const t = props.t
+          const [picking, setPicking] = useState(false)
+          const [query, setQuery] = useState('')
+          const search = query.trim().toLowerCase()
+          const visible = props.rows.filter(row => search.length === 0 || row.title.toLowerCase().indexOf(search) >= 0)
+
+          /** Apply one choice and close the picker. */
+          function pick(id, title) {
+            props.onPick(id, title)
+            setPicking(false)
+            setQuery('')
+          }
+
+          return [
+            h('button', {
+              key: 'trigger',
+              type: 'button',
+              className: 'tsk-card-input tsk-card-parent-trigger',
+              'aria-expanded': picking,
+              'aria-label': t('cardParent'),
+              onClick: () => setPicking(value => !value),
+            }, h('span', { key: 'value' }, parentValueLabel(props.valueId, props.valueTitle, props.rows, t))),
+            picking === false ? null : h('div', { key: 'picker', className: 'tsk-picker' }, [
+              h('input', {
+                key: 'search',
+                className: 'tsk-input',
+                value: query,
+                placeholder: t('cardParentSearch'),
+                'aria-label': t('cardParentSearch'),
+                onChange: event => setQuery(event.target.value),
+              }),
+              h('button', {
+                key: 'top',
+                type: 'button',
+                className: 'tsk-picker-row' + (props.valueId.length === 0 ? ' is-selected' : ''),
+                onClick: () => pick('', ''),
+              }, h('span', { key: 'title' }, t('cardParentTop'))),
+              visible.length === 0
+                ? h('div', { key: 'none', className: 'tsk-state' }, t('cardParentNone'))
+                : null,
+              ...visible.map(row => h('button', {
+                key: row.id,
+                type: 'button',
+                className: 'tsk-picker-row' + (props.valueId === row.id ? ' is-selected' : ''),
+                style: { paddingLeft: (5 + Math.min(row.depth, MAX_INDENT) * 10) + 'px' },
+                onClick: () => pick(row.id, row.title),
+              }, h('span', { key: 'title', title: row.title }, row.title))),
+            ]),
+          ]
+        }
+
+        /**
          * The "new task" card. The agent only prefills it; the click on 「创建」 is
          * what writes, so the assistant never claims a task exists by itself.
          * @param props - the folded proposal, card identity and injected face.
@@ -2459,8 +2703,6 @@ window.__ModuleLoader__.load({
           const [canceled, setCanceled] = useState(false)
           const [busy, setBusy] = useState(false)
           const [error, setError] = useState(null)
-          const [picking, setPicking] = useState(false)
-          const [parentQuery, setParentQuery] = useState('')
           const t = props.t
           const store = props.store === undefined || props.store === null ? null : props.store
           const board = useSyncExternalStore(
@@ -2480,17 +2722,6 @@ window.__ModuleLoader__.load({
            */
           function edit(patch) {
             setDraft(current => Object.assign({}, current, patch))
-          }
-
-          /**
-           * Apply one parent choice and close the picker.
-           * @param id - chosen parent id, or '' for the top level.
-           * @param title - chosen parent title, or '' for the top level.
-           */
-          function pickParent(id, title) {
-            edit({ parentId: id, parentTitle: title })
-            setPicking(false)
-            setParentQuery('')
           }
 
           /** Create the task the card describes. */
@@ -2558,8 +2789,6 @@ window.__ModuleLoader__.load({
               depth: 0,
             })
           }
-          const parentSearch = parentQuery.trim().toLowerCase()
-          const pickable = parents.filter(row => parentSearch.length === 0 || row.title.toLowerCase().indexOf(parentSearch) >= 0)
           rows.push(h('div', { key: 'head', className: 'tsk-card-head' }, [
             h('div', { key: 'title', className: 'tsk-card-title' }, t('cardTitle')),
             h('div', { key: 'hint', className: 'tsk-card-hint' }, t('cardHint')),
@@ -2612,40 +2841,14 @@ window.__ModuleLoader__.load({
             ]),
             h('div', { key: 'parent', className: 'tsk-card-field' }, [
               h('span', { key: 'label', className: 'tsk-card-label' }, t('cardParent')),
-              h('button', {
-                key: 'trigger',
-                type: 'button',
-                className: 'tsk-card-input tsk-card-parent-trigger',
-                'aria-expanded': picking,
-                'aria-label': t('cardParent'),
-                onClick: () => setPicking(value => !value),
-              }, h('span', { key: 'value' }, parentLabel(draft, parents, t))),
-              picking === false ? null : h('div', { key: 'picker', className: 'tsk-picker' }, [
-                h('input', {
-                  key: 'search',
-                  className: 'tsk-input',
-                  value: parentQuery,
-                  placeholder: t('cardParentSearch'),
-                  'aria-label': t('cardParentSearch'),
-                  onChange: event => setParentQuery(event.target.value),
-                }),
-                h('button', {
-                  key: 'top',
-                  type: 'button',
-                  className: 'tsk-picker-row' + (draft.parentId.length === 0 ? ' is-selected' : ''),
-                  onClick: () => pickParent('', ''),
-                }, h('span', { key: 'title' }, t('cardParentTop'))),
-                pickable.length === 0
-                  ? h('div', { key: 'none', className: 'tsk-state' }, t('cardParentNone'))
-                  : null,
-                ...pickable.map(row => h('button', {
-                  key: row.id,
-                  type: 'button',
-                  className: 'tsk-picker-row' + (draft.parentId === row.id ? ' is-selected' : ''),
-                  style: { paddingLeft: (5 + Math.min(row.depth, MAX_INDENT) * 10) + 'px' },
-                  onClick: () => pickParent(row.id, row.title),
-                }, h('span', { key: 'title', title: row.title }, row.title))),
-              ]),
+              h(ParentPicker, {
+                key: 'picker',
+                t,
+                rows: parents,
+                valueId: draft.parentId,
+                valueTitle: draft.parentTitle,
+                onPick: (id, title) => edit({ parentId: id, parentTitle: title }),
+              }),
             ]),
             sessionId.length === 0
               ? null
@@ -2667,6 +2870,234 @@ window.__ModuleLoader__.load({
               disabled: busy || draft.title.trim().length === 0,
               onClick: () => { void submit() },
             }, busy ? t('cardCreating') : t('cardCreate')),
+          ]))
+          return h('div', { className: 'tsk-card' }, rows)
+        }
+
+        /**
+         * The "confirm edit" card. The agent only proposes changes; the click
+         * on 「确认修改」 PATCHes the same route the detail dialog saves through.
+         * Only the fields the proposal selected are editable and submitted.
+         * @param props - the folded edit proposal, card identity and injected face.
+         * @returns the card.
+         */
+        function EditCardView(props) {
+          const meta = props.meta
+          const t = props.t
+          const store = props.store === undefined || props.store === null ? null : props.store
+          const board = useSyncExternalStore(
+            store === null ? noSubscribe : store.subscribe,
+            store === null ? () => EMPTY_BOARD : store.getSnapshot,
+          )
+          const receiptKey = typeof props.callId === 'string' && props.callId.length > 0
+            ? CARD_RECEIPT_PREFIX + props.callId
+            : null
+          const [initial] = useState(() => editDraftOf(meta))
+          const base = initial.base
+          const changes = initial.changes
+          const [draft, setDraft] = useState(initial.draft)
+          const [receipt, setReceipt] = useState(() => readCardReceipt(receiptKey))
+          const [canceled, setCanceled] = useState(false)
+          const [busy, setBusy] = useState(false)
+          const [error, setError] = useState(null)
+
+          useEffect(() => {
+            if (store === null || typeof props.load !== 'function') return
+            if (board.loadedAt === 0 || Date.now() - board.loadedAt > STALE_MS) void props.load()
+          }, [])
+
+          const live = store === null ? null : (board.tasks.find(task => task.id === meta.taskId) ?? null)
+          const title = live !== null && typeof live.title === 'string' ? live.title : base.title
+          const status = live !== null && STATUSES.includes(live.status) ? live.status : base.status
+          const priority = live !== null && PRIORITIES.includes(live.priority) ? live.priority : base.priority
+          const due = live !== null
+            ? (typeof live.due === 'string' && live.due.length > 0 ? live.due : null)
+            : (base.due.length > 0 ? base.due : null)
+          const reason = typeof meta.reason === 'string' ? meta.reason : ''
+          const patch = editPatchOf(base, draft, changes)
+          const patchCount = Object.keys(patch).length
+          const rows = []
+          const openBoard = typeof props.openBoard === 'function'
+            ? h('div', { key: 'actions', className: 'tsk-card-actions' },
+              h('button', { type: 'button', className: 'tsk-btn', onClick: () => props.openBoard() }, t('cardOpenBoard')))
+            : null
+
+          /**
+           * Change one draft field.
+           * @param next - fields to merge into the draft.
+           */
+          function edit(next) {
+            setDraft(current => Object.assign({}, current, next))
+          }
+
+          /** Send the confirmed changes through the same task route the panel uses. */
+          async function submit() {
+            if (busy) return
+            const nextTitle = draft.title.trim()
+            if (Object.hasOwn(changes, 'title') && nextTitle.length === 0) {
+              setError(t('editCardTitleRequired'))
+              return
+            }
+            const outgoing = editPatchOf(base, draft, changes)
+            if (Object.keys(outgoing).length === 0) {
+              setError(t('editCardNoChanges'))
+              return
+            }
+            if (typeof props.editFromCard !== 'function') {
+              setError(t('noChannel'))
+              return
+            }
+            setBusy(true)
+            setError(null)
+            try {
+              const task = await props.editFromCard(meta.taskId, outgoing)
+              const saved = {
+                id: typeof task?.id === 'string' ? task.id : meta.taskId,
+                title: typeof task?.title === 'string' ? task.title : (outgoing.title ?? title),
+              }
+              writeCardReceipt(receiptKey, saved)
+              setReceipt(saved)
+            } catch (failure) {
+              setError(messageOf(failure))
+            } finally {
+              setBusy(false)
+            }
+          }
+
+          if (receipt !== null) {
+            rows.push(h('div', { key: 'state', className: 'tsk-card-state' }, [
+              h('div', { key: 'title', className: 'tsk-card-state-title is-created' }, t('editCardConfirmed') + ' · ' + receipt.title),
+              h('div', { key: 'detail', className: 'tsk-card-detail' }, t('editCardConfirmedHint')),
+            ]))
+            if (openBoard !== null) rows.push(openBoard)
+            return h('div', { className: 'tsk-card' }, rows)
+          }
+          if (canceled) {
+            rows.push(h('div', { key: 'state', className: 'tsk-card-state' }, [
+              h('div', { key: 'title', className: 'tsk-card-state-title' }, t('editCardCanceled')),
+              h('div', { key: 'detail', className: 'tsk-card-detail' }, t('editCardCanceledHint')),
+            ]))
+            return h('div', { className: 'tsk-card' }, rows)
+          }
+
+          rows.push(h('div', { key: 'head', className: 'tsk-card-head' }, [
+            h('div', { key: 'title', className: 'tsk-card-title' }, t('editCardTitle')),
+            h('div', { key: 'hint', className: 'tsk-card-hint' }, t('editCardHint')),
+          ]))
+          rows.push(h('div', { key: 'task', className: 'tsk-card-task' }, [
+            h('div', { key: 'row', className: 'tsk-card-task-row' }, [
+              h('span', { key: 'title', className: 'tsk-card-task-title' }, title),
+              statusChip(props, status),
+              priorityChip(props, priority),
+              dueChip(props, { status, due }, Date.now()),
+            ]),
+            reason.length === 0
+              ? null
+              : h('div', { key: 'reason', className: 'tsk-card-reason' }, t('editCardReason') + '：' + reason),
+          ]))
+
+          /** One label, its baseline value and the editable replacement control. */
+          const fieldBlock = (field, control) => h('label', { key: field, className: 'tsk-card-field' }, [
+            h('span', { key: 'label', className: 'tsk-card-label' }, editFieldLabel(t, field)),
+            h('div', { key: 'old', className: 'tsk-card-old' }, t('cardOld') + editOldText(t, field, base)),
+            control,
+          ])
+          const fields = []
+          if (Object.hasOwn(changes, 'title')) {
+            fields.push(fieldBlock('title', h('input', {
+              className: 'tsk-card-input',
+              type: 'text',
+              value: draft.title,
+              placeholder: t('cardTitlePlaceholder'),
+              'aria-label': t('cardFieldTitle'),
+              onChange: event => edit({ title: event.target.value }),
+            })))
+          }
+          const factFields = []
+          if (Object.hasOwn(changes, 'status')) {
+            factFields.push(fieldBlock('status', h('select', {
+              className: 'tsk-card-select',
+              value: draft.status,
+              'aria-label': t('status'),
+              onChange: event => edit({ status: event.target.value }),
+            }, STATUSES.map(value => h('option', { key: value, value },
+              t('status' + value.charAt(0).toUpperCase() + value.slice(1)))))))
+          }
+          if (Object.hasOwn(changes, 'priority')) {
+            factFields.push(fieldBlock('priority', h('select', {
+              className: 'tsk-card-select',
+              value: draft.priority,
+              'aria-label': t('priority'),
+              onChange: event => edit({ priority: event.target.value }),
+            }, PRIORITIES.map(value => h('option', { key: value, value },
+              t('priority' + value.charAt(0).toUpperCase() + value.slice(1)))))))
+          }
+          if (Object.hasOwn(changes, 'due')) {
+            factFields.push(fieldBlock('due', h('input', {
+              className: 'tsk-card-date',
+              type: 'date',
+              value: draft.due,
+              'aria-label': t('due'),
+              onChange: event => edit({ due: event.target.value }),
+            })))
+          }
+          if (factFields.length > 0) {
+            fields.push(h('div', { key: 'facts', className: 'tsk-card-row' }, factFields))
+          }
+          if (Object.hasOwn(changes, 'note')) {
+            fields.push(fieldBlock('note', h('textarea', {
+              className: 'tsk-card-textarea',
+              value: draft.note,
+              placeholder: t('notePlaceholder'),
+              'aria-label': t('note'),
+              onChange: event => edit({ note: event.target.value }),
+            })))
+          }
+          if (Object.hasOwn(changes, 'parentId')) {
+            const parents = moveCandidates(groupTasks(board.tasks).groups, meta.taskId)
+            if (draft.parentId.length > 0 && !parents.some(row => row.id === draft.parentId)) {
+              const fallback = draft.parentTitle.length > 0
+                ? draft.parentTitle
+                : (draft.parentId === base.parentId && base.parentTitle.length > 0 ? base.parentTitle : draft.parentId)
+              parents.unshift({ id: draft.parentId, title: fallback, depth: 0 })
+            }
+            fields.push(h('div', { key: 'parentId', className: 'tsk-card-field' }, [
+              h('span', { key: 'label', className: 'tsk-card-label' }, editFieldLabel(t, 'parentId')),
+              h('div', { key: 'old', className: 'tsk-card-old' }, t('cardOld') + editOldText(t, 'parentId', base)),
+              h(ParentPicker, {
+                key: 'picker',
+                t,
+                rows: parents,
+                valueId: draft.parentId,
+                valueTitle: draft.parentTitle,
+                onPick: (id, valueTitle) => edit({ parentId: id, parentTitle: valueTitle }),
+              }),
+            ]))
+          }
+          if (fields.length === 0) {
+            rows.push(h('div', { key: 'nochange', className: 'tsk-card-hint' }, t('editCardUnchanged')))
+          } else {
+            rows.push(h('div', { key: 'fields', className: 'tsk-card-fields' }, fields))
+          }
+          if (fields.length > 0 && patchCount === 0) {
+            rows.push(h('div', { key: 'unchanged', className: 'tsk-card-hint' }, t('editCardUnchanged')))
+          }
+          if (error !== null) rows.push(h('div', { key: 'error', className: 'tsk-error' }, error))
+          const titleMissing = Object.hasOwn(changes, 'title') && draft.title.trim().length === 0
+          rows.push(h('div', { key: 'actions', className: 'tsk-card-actions' }, [
+            h('button', {
+              key: 'cancel',
+              type: 'button',
+              className: 'tsk-btn',
+              onClick: () => setCanceled(true),
+            }, t('cancel')),
+            h('button', {
+              key: 'confirm',
+              type: 'button',
+              className: 'tsk-btn is-primary',
+              disabled: busy || titleMissing || patchCount === 0,
+              onClick: () => { void submit() },
+            }, busy ? t('editCardConfirming') : t('editCardConfirm')),
           ]))
           return h('div', { className: 'tsk-card' }, rows)
         }
@@ -2809,10 +3240,13 @@ window.__ModuleLoader__.load({
           const proposals = data !== undefined && data !== null && Array.isArray(data.proposals)
             ? data.proposals
             : []
-          const cards = proposals.filter(proposal => proposal.kind !== 'complete' || proposal.taskId.length > 0)
+          const cards = proposals.filter(proposal => (
+            (proposal.kind !== 'complete' && proposal.kind !== 'edit') || proposal.taskId.length > 0
+          ))
           if (cards.length === 0) return null
-          return h('div', { className: 'tsk-tail' }, cards.map(proposal => proposal.kind === 'complete'
-            ? h(CompleteCardView, {
+          return h('div', { className: 'tsk-tail' }, cards.map((proposal) => {
+            if (proposal.kind === 'complete') {
+              return h(CompleteCardView, {
                 key: proposal.callId,
                 meta: proposal,
                 callId: proposal.callId,
@@ -2822,18 +3256,32 @@ window.__ModuleLoader__.load({
                 completeFromCard: props.completeFromCard,
                 openBoard: props.openBoard,
               })
-            : h(TaskCardView, {
+            }
+            if (proposal.kind === 'edit') {
+              return h(EditCardView, {
                 key: proposal.callId,
                 meta: proposal,
                 callId: proposal.callId,
-                sessionId,
-                sessionTitle,
                 t: props.t,
                 store: props.store,
                 load: props.load,
-                createFromCard: props.createFromCard,
+                editFromCard: props.editFromCard,
                 openBoard: props.openBoard,
-              })))
+              })
+            }
+            return h(TaskCardView, {
+              key: proposal.callId,
+              meta: proposal,
+              callId: proposal.callId,
+              sessionId,
+              sessionTitle,
+              t: props.t,
+              store: props.store,
+              load: props.load,
+              createFromCard: props.createFromCard,
+              openBoard: props.openBoard,
+            })
+          }))
         }
 
         /**

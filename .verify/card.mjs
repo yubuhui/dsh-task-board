@@ -169,10 +169,61 @@ assert.equal(doneState.proposals[0].taskId, 'task-1')
 assert.equal(doneState.proposals[0].status, 'todo')
 assert.equal(doneState.proposals[0].reason, '本轮已经完成')
 
+/* ── an edit proposal folds with its before snapshot and changes ─────────── */
+
+const editBase = {
+  title: '子项',
+  status: 'todo',
+  priority: 'medium',
+  due: '',
+  note: '旧进展',
+  parentId: 'task-1',
+  parentTitle: '任务面板',
+}
+const editChanges = {
+  title: '新的子项标题',
+  status: 'active',
+  priority: 'high',
+  due: '2026-12-30',
+  note: '新进展',
+  parentId: '',
+  parentTitle: '',
+}
+const editMeta = {
+  kind: 'edit',
+  taskId: 'task-2',
+  title: '子项',
+  priority: 'medium',
+  due: '',
+  base: editBase,
+  changes: editChanges,
+  reason: '这条任务已经进入新阶段',
+}
+const editCall = {
+  type: 'tool/call',
+  data: { turn: 9, step: 1, callId: 'call-edit', name: 'task_board_propose_edit', arguments: '{"taskId":"task-2","status":"active"}' },
+}
+assert.deepEqual(definition.match(editCall), { id: '9', role: 'update' })
+let editState = definition.start({}, { event: { type: 'turn/start', data: { turn: 9 } } })
+editState = definition.update({ state: editState }, { event: editCall })
+editState = definition.update({ state: editState }, {
+  event: { type: 'tool/result', data: { turn: 9, step: 1, message: { isError: false, source: { callId: 'call-edit' } }, meta: editMeta } },
+})
+assert.equal(editState.proposals.length, 1)
+const foldedEdit = editState.proposals[0]
+assert.equal(foldedEdit.kind, 'edit')
+assert.equal(foldedEdit.taskId, 'task-2')
+assert.deepEqual(foldedEdit.base, editBase)
+assert.deepEqual(foldedEdit.changes, editChanges)
+assert.equal(foldedEdit.reason, '这条任务已经进入新阶段')
+assert.equal(foldedEdit.priority, 'medium')
+assert.equal(foldedEdit.due, '')
+
 /* ── the card itself ───────────────────────────────────────────────────── */
 
 const face = tail.config.inject()
 assert.equal(typeof face.createFromCard, 'function')
+assert.equal(typeof face.editFromCard, 'function')
 assert.equal(typeof face.completeFromCard, 'function')
 assert.equal(typeof face.openBoard, 'function')
 assert.equal(typeof face.t, 'function')
@@ -468,6 +519,193 @@ assert.equal(byClass(mixed.tree, 'tsk-card').length, 2, 'new-task and completion
 assert.equal(textOf(mixed.tree).includes('New task'), true)
 assert.equal(textOf(mixed.tree).includes('Mark this task as done?'), true)
 
+/* ── edit confirmation: editable proposal, only the click PATCHes ───────── */
+
+const editProposal = { ...editMeta, callId: 'call-edit-ok' }
+const editStore = createBoardStore(boardTasks.map(task => (
+  task.id === 'task-2' ? { ...task, note: '旧进展' } : { ...task }
+)))
+const editCard = mount(tail.Component, { ...baseProps, store: editStore, turn: oneProposalTurn(editProposal) })
+const editText = textOf(editCard.tree)
+assert.equal(byClass(editCard.tree, 'tsk-card').length, 1)
+assert.equal(editText.includes('Confirm these task changes?'), true)
+assert.equal(editText.includes('nothing changes until you press “Confirm changes”'), true)
+assert.equal(editText.includes('这条任务已经进入新阶段'), true)
+assert.equal(editText.includes('Reason for change'), true)
+assert.equal(byClass(editCard.tree, 'tsk-card-old').length, 6, 'every proposed field shows its baseline value')
+assert.equal(editText.includes('was: Todo'), true)
+assert.equal(editText.includes('was: 旧进展'), true)
+assert.equal(editText.includes('was: Not set'), true)
+assert.ok(byClass(editCard.tree, 'tsk-card-old').some(node => textOf(node).includes('was: 任务面板')))
+
+assert.equal(byClass(editCard.tree, 'tsk-card-input').length, 2, 'title input plus the parent trigger')
+assert.equal(byClass(editCard.tree, 'tsk-card-input')[0].props.value, '新的子项标题')
+const editSelects = byClass(editCard.tree, 'tsk-card-select')
+assert.equal(editSelects.length, 2)
+assert.equal(editSelects[0].props.value, 'active')
+assert.equal(editSelects[1].props.value, 'high')
+assert.equal(byClass(editCard.tree, 'tsk-card-date')[0].props.value, '2026-12-30')
+assert.equal(byClass(editCard.tree, 'tsk-card-textarea')[0].props.value, '新进展')
+assert.equal(byClass(editCard.tree, 'is-primary')[0].props.disabled, false)
+assert.equal(textOf(parentTrigger(editCard.tree)), 'Top level (no parent)', 'the proposed move to top level is preselected')
+parentTrigger(editCard.tree).props.onClick()
+assert.equal(pickerRows(editCard.tree).length, 2, 'top level plus the only valid parent; self is excluded')
+assert.ok(pickerRows(editCard.tree).some(row => textOf(row) === '任务面板'))
+assert.equal(pickerRows(editCard.tree).some(row => textOf(row) === '子项'), false)
+assert.ok(pickerRows(editCard.tree)[0].props.className.includes('is-selected'))
+parentTrigger(editCard.tree).props.onClick()
+
+// The user can adjust the proposed value before confirming.
+byClass(editCard.tree, 'tsk-card-input')[0].props.onChange({ target: { value: '用户改后的标题' } })
+const editRequestsBefore = requests.length
+byClass(editCard.tree, 'is-primary')[0].props.onClick()
+await new Promise(resolve => setTimeout(resolve, 0))
+assert.equal(requests.length, editRequestsBefore + 1, 'confirming sends exactly one PATCH')
+const editRequest = requests[requests.length - 1]
+assert.equal(editRequest.path, '/plugin/task-board/tasks/task-2')
+assert.equal(editRequest.init.method, 'PATCH')
+assert.equal(editRequest.init.headers['x-task-board'], '1')
+assert.deepEqual(JSON.parse(editRequest.init.body), {
+  title: '用户改后的标题',
+  status: 'active',
+  priority: 'high',
+  due: '2026-12-30',
+  note: '新进展',
+  parentId: null,
+})
+assert.equal(face.store.getSnapshot().tasks.find(task => task.id === 'task-2').title, '用户改后的标题')
+assert.equal(textOf(editCard.tree).includes('Changes saved'), true)
+assert.equal(textOf(editCard.tree).includes('用户改后的标题'), true)
+assert.equal(byClass(editCard.tree, 'is-primary').length, 0, 'a confirmed edit leaves no confirm button')
+
+// Remounting the same tool call must not send the PATCH again.
+const editReplay = mount(tail.Component, { ...baseProps, store: editStore, turn: oneProposalTurn(editProposal) })
+assert.equal(textOf(editReplay.tree).includes('Changes saved'), true)
+assert.equal(byClass(editReplay.tree, 'tsk-card-input').length, 0)
+assert.equal(requests.length, editRequestsBefore + 1)
+
+// Cancel leaves the task and shared board untouched.
+const cancelEditStore = createBoardStore(boardTasks.map(task => ({ ...task })))
+const cancelEdit = mount(tail.Component, {
+  ...baseProps,
+  store: cancelEditStore,
+  turn: oneProposalTurn({ ...editMeta, callId: 'call-edit-cancel' }),
+})
+const cancelEditBefore = requests.length
+byClass(cancelEdit.tree, 'tsk-btn').find(node => textOf(node) === 'Cancel').props.onClick()
+assert.equal(textOf(cancelEdit.tree).includes('Changes canceled'), true)
+assert.equal(textOf(cancelEdit.tree).includes('The task is unchanged.'), true)
+assert.equal(cancelEditStore.getSnapshot().tasks.find(task => task.id === 'task-2').title, '子项')
+assert.equal(requests.length, cancelEditBefore)
+
+/* ── only proposed fields are editable; clears map to null / empty ──────── */
+
+const clearMeta = {
+  ...editMeta,
+  callId: 'call-edit-clear',
+  base: { ...editBase, due: '2026-12-31', note: '旧进展' },
+  changes: { priority: 'high', due: '', note: '' },
+  reason: '',
+}
+const clearStore = createBoardStore(boardTasks.map(task => (
+  task.id === 'task-2' ? { ...task, due: '2026-12-31', note: '旧进展' } : { ...task }
+)))
+const clearCard = mount(tail.Component, { ...baseProps, store: clearStore, turn: oneProposalTurn(clearMeta) })
+assert.equal(byClass(clearCard.tree, 'tsk-card-input').length, 0, 'unproposed title is not editable')
+assert.equal(byClass(clearCard.tree, 'tsk-card-select').length, 1, 'only priority is offered')
+assert.equal(byClass(clearCard.tree, 'tsk-card-date').length, 1)
+assert.equal(byClass(clearCard.tree, 'tsk-card-textarea').length, 1)
+assert.equal(byClass(clearCard.tree, 'tsk-card-parent-trigger').length, 0, 'parent is not offered when unchanged')
+assert.equal(textOf(clearCard.tree).includes('Reason for change'), false)
+assert.ok(byClass(clearCard.tree, 'tsk-card-old').some(node => textOf(node).includes('was: 2026-12-31')))
+const clearBefore = requests.length
+byClass(clearCard.tree, 'is-primary')[0].props.onClick()
+await new Promise(resolve => setTimeout(resolve, 0))
+assert.equal(requests.length, clearBefore + 1)
+assert.deepEqual(JSON.parse(requests[requests.length - 1].init.body), {
+  priority: 'high',
+  due: null,
+  note: '',
+})
+assert.equal(textOf(clearCard.tree).includes('Changes saved'), true)
+
+// Reverting every proposed field disables the confirm button and writes nothing.
+const revertMeta = {
+  ...editMeta,
+  callId: 'call-edit-revert',
+  base: { ...editBase, priority: 'medium' },
+  changes: { priority: 'high' },
+  reason: '',
+}
+const revertStore = createBoardStore(boardTasks.map(task => ({ ...task })))
+const revertCard = mount(tail.Component, { ...baseProps, store: revertStore, turn: oneProposalTurn(revertMeta) })
+byClass(revertCard.tree, 'tsk-card-select')[0].props.onChange({ target: { value: 'medium' } })
+assert.equal(byClass(revertCard.tree, 'is-primary')[0].props.disabled, true)
+assert.equal(textOf(revertCard.tree).includes('No changes left to save'), true)
+const revertBefore = requests.length
+byClass(revertCard.tree, 'is-primary')[0].props.onClick()
+await new Promise(resolve => setTimeout(resolve, 0))
+assert.equal(requests.length, revertBefore)
+assert.equal(textOf(revertCard.tree).includes('nothing to save'), true)
+assert.equal(revertStore.getSnapshot().tasks.find(task => task.id === 'task-2').priority, 'medium')
+
+/* ── a failed PATCH stays on the card and can be retried ────────────────── */
+
+const failStore = createBoardStore(boardTasks.map(task => ({ ...task })))
+const failCard = mount(tail.Component, {
+  ...baseProps,
+  store: failStore,
+  turn: oneProposalTurn({ ...editMeta, callId: 'call-edit-fail', base: { ...editBase, priority: 'medium' }, changes: { priority: 'high' } }),
+})
+const failBefore = requests.length
+let failCalls = 0
+const successFetch = globalThis.fetch
+globalThis.fetch = async () => {
+  failCalls += 1
+  return {
+    ok: false,
+    status: 500,
+    async json() {
+      return { error: 'disk full' }
+    },
+  }
+}
+byClass(failCard.tree, 'is-primary')[0].props.onClick()
+await new Promise(resolve => setTimeout(resolve, 0))
+assert.equal(failCalls, 1)
+assert.equal(textOf(failCard.tree).includes('disk full'), true)
+assert.equal(byClass(failCard.tree, 'is-primary').length, 1, 'a failed edit remains confirmable')
+assert.equal(byClass(failCard.tree, 'is-primary')[0].props.disabled, false)
+assert.equal(failStore.getSnapshot().tasks.find(task => task.id === 'task-2').priority, 'medium')
+assert.equal(requests.length, failBefore)
+globalThis.fetch = successFetch
+byClass(failCard.tree, 'is-primary')[0].props.onClick()
+await new Promise(resolve => setTimeout(resolve, 0))
+assert.equal(requests.length, failBefore + 1)
+assert.equal(face.store.getSnapshot().tasks.find(task => task.id === 'task-2').priority, 'high')
+assert.equal(textOf(failCard.tree).includes('Changes saved'), true)
+
+// All three kinds share the tail and render one card each.
+const mixedWithEdit = mount(tail.Component, {
+  ...baseProps,
+  store: createBoardStore(boardTasks.map(task => ({ ...task }))),
+  turn: {
+    data: {
+      get: key => (key === 'taskBoard'
+        ? { proposals: [
+            { ...meta, callId: 'call-mix-create-3' },
+            { ...doneProposal, callId: 'call-mix-done-3' },
+            { ...editMeta, callId: 'call-mix-edit-3', base: { ...editBase, priority: 'medium' }, changes: { priority: 'high' } },
+          ] }
+        : undefined),
+    },
+  },
+})
+assert.equal(byClass(mixedWithEdit.tree, 'tsk-card').length, 3, 'new, done and edit proposals share the tail')
+assert.equal(textOf(mixedWithEdit.tree).includes('New task'), true)
+assert.equal(textOf(mixedWithEdit.tree).includes('Mark this task as done?'), true)
+assert.equal(textOf(mixedWithEdit.tree).includes('Confirm these task changes?'), true)
+
 console.log('registered slots:', registrations.map(entry => entry.config.name + ':' + (entry.config.key || entry.config.id)).join(', '))
 console.log('posted:', requests[0].path, requests[0].init.method)
-console.log('ok: the card folds per Turn, renders at the turn tail, and only the confirm writes')
+console.log('ok: new, edit and done cards fold per Turn, render at the turn tail, and only the confirm writes')
